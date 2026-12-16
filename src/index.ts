@@ -4,6 +4,8 @@ import type { MockEventInput } from "./relay-store";
 export { RelayStore } from "./relay-store";
 
 const STORE_NAME = "default";
+const LOCAL_MOCK_MODE = "local-mock";
+const MOCK_ROUTES = new Set(["/mock/events", "/mock/notify"]);
 
 function json(body: unknown, status = 200): Response {
   return Response.json(body, { status });
@@ -27,6 +29,13 @@ export default {
 
     if (request.method === "GET" && url.pathname === "/health") {
       return json({ ok: true, mode: env.RELAY_MODE });
+    }
+
+    // Mock routes exist only in local mock mode. In any other mode, or when
+    // RELAY_MODE is missing, they answer 404 before touching storage or
+    // attempting to send anything.
+    if (MOCK_ROUTES.has(url.pathname) && env.RELAY_MODE !== LOCAL_MOCK_MODE) {
+      return json({ error: "not_found" }, 404);
     }
 
     if (url.pathname === "/mock/events") {

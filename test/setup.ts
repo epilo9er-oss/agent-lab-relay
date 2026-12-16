@@ -1,31 +1,19 @@
+import { env } from "cloudflare:test";
 import { afterEach } from "vitest";
 
 /**
- * Network guard for every test.
- *
- * Replaces the global fetch inside the Workers test runtime. Any request is
- * refused and recorded; after each test the record is checked, so a test
- * fails if the code under test tried to make a real external request, even
- * if that code swallowed the error.
- *
- * The miniflare `outboundService` in vitest.config.ts is a second layer that
- * stops anything that gets past this guard from leaving the machine.
+ * Returns and clears the outbound requests recorded by the miniflare
+ * `outboundService` in vitest.config.ts.
  */
-const blockedAttempts: string[] = [];
-
-globalThis.fetch = async (input: RequestInfo | URL, _init?: RequestInit) => {
-  const url = input instanceof Request ? input.url : String(input);
-  blockedAttempts.push(url);
-  throw new Error(`Real network request blocked in tests: ${url}`);
-};
-
-/** Returns and clears the recorded attempts, for tests that expect one. */
-export function takeBlockedAttempts(): string[] {
-  return blockedAttempts.splice(0);
+export async function takeBlockedAttempts(): Promise<string[]> {
+  const res = await env.NET_GUARD.fetch("http://net-guard.test/take");
+  return (await res.json()) as string[];
 }
 
-afterEach(() => {
-  const attempts = takeBlockedAttempts();
+// Fail any test that tried to make a real external request. This runs after
+// the test body, so it catches attempts whose errors were swallowed.
+afterEach(async () => {
+  const attempts = await takeBlockedAttempts();
   if (attempts.length > 0) {
     throw new Error(`Test attempted real network request(s): ${attempts.join(", ")}`);
   }

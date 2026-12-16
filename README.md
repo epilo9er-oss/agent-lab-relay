@@ -14,7 +14,12 @@ The planned stack is TypeScript on Cloudflare Workers with SQLite-backed Durable
 
 ## Run the local mock
 
-No Cloudflare account, login, or secret is needed. Requires Node.js 22 or later.
+No Cloudflare account, login, or secret is needed.
+
+**Node.js:** `^22.19.0 || ^24.0.0 || >=26.0.0` (also in `package.json` `engines`). `.nvmrc` selects Node 24.
+
+- Tested with Node.js 22.23.5 on Linux.
+- The range comes from dependency declarations, not from testing each version: Wrangler and Miniflare require `>=22.19.0`, and Vitest 5 requires `^22.12.0 || ^24.0.0 || >=26.0.0`.
 
 ```sh
 git clone https://github.com/epilo9er-oss/agent-lab-relay.git
@@ -46,6 +51,18 @@ pgrep -af "wrangler|workerd" || echo "nothing running"
 
 Local Durable Object data lives in `.wrangler/` (git-ignored). Delete that folder to start from an empty store.
 
+### Offline runs
+
+`npm run dev` starts Wrangler through `scripts/dev.mjs`, which always sets:
+
+| Variable | Effect |
+| --- | --- |
+| `CLOUDFLARE_CF_FETCH_ENABLED=false` | Uses built-in `request.cf` data instead of downloading it from Cloudflare |
+| `WRANGLER_SEND_METRICS=false` | Sends no usage metrics (`wrangler.jsonc` also sets `send_metrics: false`) |
+| `WRANGLER_HIDE_BANNER=true` | Hides the startup banner |
+
+After `npm ci`, the mock needs no network access. Running `wrangler dev` directly, without the wrapper, may still try to reach Cloudflare. Tests never reach the network: any outbound request from the Workers runtime is recorded and fails the test.
+
 ### What is in the mock
 
 | Path | Purpose |
@@ -53,7 +70,8 @@ Local Durable Object data lives in `.wrangler/` (git-ignored). Delete that folde
 | `src/index.ts` | Worker routes: `/health`, `/mock/events`, `/mock/notify` |
 | `src/relay-store.ts` | `RelayStore` Durable Object with a SQLite `events` table and duplicate detection |
 | `src/outbound.ts` | The only place outbound requests may go through; it blocks every request |
-| `test/setup.ts` | Fails any test that tries a real network request |
+| `test/setup.ts` | Fails any test that tried a real network request (attempts are recorded by the miniflare outbound service in `vitest.config.ts`) |
+| `scripts/dev.mjs` | Cross-platform `npm run dev` wrapper that turns off Wrangler's own outbound requests |
 | `wrangler.jsonc` | Local-only config: Durable Object binding and `new_sqlite_classes` migration, no account id |
 | `.dev.vars.example` | Example local variables with fake values only |
 
@@ -75,7 +93,10 @@ TypeScript와 Cloudflare Workers를 사용하고, 처리 상태는 SQLite 기반
 
 ### 로컬 모의 환경 실행
 
-Node.js 22 이상이 필요합니다.
+**Node.js:** `^22.19.0 || ^24.0.0 || >=26.0.0` (`package.json`의 `engines`와 같습니다). `.nvmrc`는 Node 24를 지정합니다.
+
+- 실제로 테스트한 버전은 Linux의 Node.js 22.23.5입니다.
+- 이 범위는 버전별로 테스트한 결과가 아니라 의존성 선언에서 가져왔습니다. Wrangler와 Miniflare는 `>=22.19.0`, Vitest 5는 `^22.12.0 || ^24.0.0 || >=26.0.0`을 요구합니다.
 
 ```sh
 npm ci
@@ -84,6 +105,16 @@ npm run dev     # http://127.0.0.1:8787 에서 로컬 서버 실행
 ```
 
 위의 영어 섹션에 있는 `curl` 명령으로 합성 데이터를 저장하고 조회할 수 있습니다. 서버는 `npm run dev`를 실행한 터미널에서 `Ctrl+C`로 종료하고, `pgrep -af "wrangler|workerd"`로 남은 프로세스가 없는지 확인합니다. 로컬 데이터는 git에서 제외된 `.wrangler/` 폴더에 저장됩니다.
+
+### 오프라인 실행
+
+`npm run dev`는 `scripts/dev.mjs`를 통해 Wrangler를 실행하며, 항상 다음 값을 설정합니다.
+
+- `CLOUDFLARE_CF_FETCH_ENABLED=false`: `request.cf` 데이터를 Cloudflare에서 내려받지 않고 내장 값을 사용합니다.
+- `WRANGLER_SEND_METRICS=false`: 사용 통계를 보내지 않습니다 (`wrangler.jsonc`에도 `send_metrics: false`가 있습니다).
+- `WRANGLER_HIDE_BANNER=true`: 시작 배너를 숨깁니다.
+
+`npm ci` 이후에는 네트워크 없이 실행됩니다. 래퍼 없이 `wrangler dev`를 직접 실행하면 Cloudflare에 접속을 시도할 수 있습니다. 테스트 중 Workers 런타임에서 외부로 나가는 요청은 모두 기록되고 해당 테스트를 실패시킵니다.
 
 ## License · 라이선스
 

@@ -5,8 +5,9 @@
   "compatibility_date": "2026-12-01",
   // No account_id or routes: this config is for local development only.
   "workers_dev": false,
-  // Keep Wrangler from sending usage metrics, so local runs make no
-  // unexpected outbound connections.
+  // Opt this project out of Wrangler usage metrics. This does not stop every
+  // request Wrangler makes on its own; `npm run dev` (scripts/dev.mjs) also
+  // turns off the request.cf data download and the banner. See README.
   "send_metrics": false,
   "vars": {
     "RELAY_MODE": "local-mock"
