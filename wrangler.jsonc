@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agent-lab-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  // No account_id or routes: this config is for local development only.
+  "workers_dev": false,
+  // Keep Wrangler from sending usage metrics, so local runs make no
+  // unexpected outbound connections.
+  "send_metrics": false,
+  "vars": {
+    "RELAY_MODE": "local-mock"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "RELAY_STORE", "class_name": "RelayStore" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RelayStore"] }]
+}
