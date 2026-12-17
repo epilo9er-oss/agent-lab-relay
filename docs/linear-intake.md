@@ -90,7 +90,7 @@ Other payload fields, such as `actor`, `url`, and `data.userId`, are not copied 
 
 ### How `eventCreatedAt` is used
 
-`eventCreatedAt` is the only time taken from the payload that a decision depends on. It is saved with the request comment, and a review result counts only if its own `eventCreatedAt` is later. Arrival order is never used.
+Two times from the payload are used, for different checks. `webhookTimestamp` checks the request time: a delivery more than 60 s from now is rejected with 401. `eventCreatedAt` checks the written order of review results: it is saved with the request comment, and a review result counts only if its own `eventCreatedAt` is later. Arrival order is never used.
 
 | Request comment | Result comment | Outcome |
 | --- | --- | --- |

@@ -910,3 +910,167 @@ describe("fix 4: a late different result keeps the earlier end reason", () => {
     expect(snap.seq).toBe(41);
   });
 });
+
+// ---------------------------------------------------------------------------
+// AGE-44: alarm failures must not strand a request in `sending` or stop
+// recovery, and the two alarm-time guards are checked by the time armed.
+
+type AlarmInternals = { ctx: DurableObjectState; scheduleNext(now: number): Promise<void> };
+const alarmInternals = (inst: RelayStore) => inst as unknown as AlarmInternals;
+
+/** Makes the next `times` setAlarm calls of this instance throw. */
+function failSetAlarm(inst: RelayStore, times: number) {
+  const storage = alarmInternals(inst).ctx.storage;
+  const real = storage.setAlarm.bind(storage);
+  let left = times;
+  storage.setAlarm = (...args: Parameters<typeof real>) => {
+    if (left > 0) {
+      left--;
+      return Promise.reject(new Error("injected setAlarm failure"));
+    }
+    return real(...args);
+  };
+}
+
+describe("AGE-44 N2: the recovery alarm cannot be set before a send", () => {
+  it("drops only this run's live-send marks and throws; 0 sends; the next run marks needs_check with 0 more sends and no 10 s loop", async () => {
+    const store = freshStore("n2");
+    await acceptRequest(store);
+    const earlier = "00000000-0000-4000-8000-0000000000a1";
+
+    const first = await runInDurableObject(store, async (inst: RelayStore) => {
+      // A mark from some other run must survive this run's cleanup.
+      internals(inst).inFlight.add(earlier);
+      let calls = 0;
+      failSetAlarm(inst, 1);
+      const err = await inst
+        .dispatchDue({ sender: { send: async () => (calls++, { kind: "acknowledged" }) }, lookup: registered, now: () => T0 })
+        .then(() => null, (e: unknown) => e);
+      const marks = [...internals(inst).inFlight];
+      internals(inst).inFlight.delete(earlier);
+      return { message: err instanceof Error ? err.message : String(err), calls, marks };
+    });
+    expect(first.message).toBe("injected setAlarm failure");
+    expect(first.calls).toBe(0);
+    expect(first.marks).toEqual([earlier]);
+    let snap = await only(store);
+    expect(snap.request.status).toBe("sending");
+    expect(snap.mockSends).toEqual([]);
+
+    // The next recovery run, 11 minutes later: needs_check, nothing sent.
+    const later = T0 + 11 * 60_000;
+    const second = await runInDurableObject(store, async (inst: RelayStore, state) => {
+      let calls = 0;
+      const report = await inst.dispatchDue({
+        sender: { send: async () => (calls++, { kind: "acknowledged" }) },
+        lookup: registered,
+        now: () => later,
+        scheduleAlarm: true,
+      });
+      return { report, calls, alarm: await state.storage.getAlarm() };
+    });
+    expect(second.calls).toBe(0);
+    expect(second.report.sent).toEqual([]);
+    snap = await only(store);
+    expect(snap.request).toMatchObject({ status: "needs_check", checkReason: "send_interrupted" });
+    expect(snap.mockSends).toEqual([]);
+    // Not re-armed 10 s ahead for this request: what is left is its expiry.
+    expect(second.alarm).toBe(Date.parse(REQUEST.expiresAt));
+    expect(second.alarm).not.toBe(later + 10_000);
+
+    // Further runs send nothing either.
+    expect((await dispatch(store, later + 60_000)).sent).toEqual([]);
+    expect((await only(store)).mockSends).toEqual([]);
+  });
+
+  it("through the alarm path: the failing run re-arms, the next alarm alone marks needs_check, 0 sends", async () => {
+    const store = freshStore("n2-alarm");
+    await enableSending(store);
+    const now = Date.now();
+    expect((await deliver(commentEvent(now), store, { now })).body).toEqual({ outcome: "accepted" });
+
+    await runInDurableObject(store, (inst: RelayStore) => failSetAlarm(inst, 1));
+    expect(await runDurableObjectAlarm(store)).toBe(true);
+    let snap = await only(store);
+    expect(snap.request.status).toBe("sending");
+    expect(snap.mockSends).toEqual([]);
+    expect(await runInDurableObject(store, (inst: RelayStore) => internals(inst).inFlight.size)).toBe(0);
+
+    expect(await runDurableObjectAlarm(store)).toBe(true);
+    snap = await only(store);
+    expect(snap.request).toMatchObject({ status: "needs_check", checkReason: "send_interrupted" });
+    expect(snap.mockSends).toEqual([]);
+    expect(await getAlarm(store)).toBe(Date.parse(REQUEST.expiresAt));
+  });
+});
+
+describe("AGE-44 N1: alarm() and its own re-arm both fail", () => {
+  it("the error reaches the caller of alarm(), so the platform retry can apply; nothing is sent", async () => {
+    const store = freshStore("n1");
+    await enableSending(store);
+    // Every send-step run fails inside transaction A.
+    await runInDurableObject(store, (_i: RelayStore, state) => {
+      state.storage.sql.exec(`ALTER TABLE dispatch_attempts RENAME TO dispatch_attempts_off`);
+    });
+    const now = Date.now();
+    expect((await deliver(commentEvent(now), store, { now })).body).toEqual({ outcome: "accepted" });
+
+    const message = await runInDurableObject(store, async (inst: RelayStore) => {
+      failSetAlarm(inst, 1);
+      return inst.alarm().then(
+        () => "resolved",
+        (e: unknown) => (e instanceof Error ? e.message : String(e)),
+      );
+    });
+    expect(message).toBe("injected setAlarm failure");
+
+    // When the re-arm works again, the usual growing delay is used.
+    const before = Date.now();
+    await runInDurableObject(store, (inst: RelayStore) => inst.alarm());
+    const retryAt = await getAlarm(store);
+    expect(retryAt).not.toBeNull();
+    expect(retryAt!).toBeGreaterThanOrEqual(before + 2 * 60_000);
+    expect(retryAt!).toBeLessThan(Date.now() + 2 * 60_000 + 5_000);
+    await runInDurableObject(store, (_i: RelayStore, state) => {
+      state.storage.sql.exec(`ALTER TABLE dispatch_attempts_off RENAME TO dispatch_attempts`);
+    });
+    const snap = await only(store);
+    expect(snap.request.status).toBe("pending");
+    expect(snap.mockSends).toEqual([]);
+  });
+});
+
+describe("AGE-44: alarm time guards, checked by the time armed", () => {
+  it("a live send whose deadline is imminent is armed no earlier than 10 s from now", async () => {
+    const store = freshStore("min-gap");
+    await acceptRequest(store);
+    const nearly = (id: string): RegisteredRequest | undefined => {
+      const r = registered(id);
+      return r && { ...r, expiresAt: new Date(T0 + 1_000).toISOString() };
+    };
+    const armed = await runInDurableObject(store, async (inst: RelayStore, state) => {
+      const block = blockingSender();
+      const done = inst.dispatchDue({ sender: block.sender, lookup: nearly, now: () => T0 });
+      await block.started;
+      const alarm = await state.storage.getAlarm();
+      block.release({ kind: "acknowledged" });
+      await done;
+      return alarm;
+    });
+    // The expiry (T0 + 1 s) is earlier, but a running send never makes the
+    // alarm fire sooner than one send timeout from now.
+    expect(armed).toBe(T0 + 10_000);
+  });
+
+  it("a pending request with no reservation is armed for now", async () => {
+    const store = freshStore("no-reservation-alarm");
+    await acceptRequest(store);
+    const at = T0 + 5_000;
+    const armed = await runInDurableObject(store, async (inst: RelayStore, state) => {
+      state.storage.sql.exec(`DELETE FROM dispatch_reservations`);
+      await alarmInternals(inst).scheduleNext(at);
+      return state.storage.getAlarm();
+    });
+    expect(armed).toBe(at);
+  });
+});
