@@ -48,6 +48,12 @@ Not confirmed until real Linear payloads are measured:
 
 The limit is one constant, `MAX_WEBHOOK_BODY_BYTES`, so it can be changed after those measurements without touching the rest of the intake.
 
+### What a 413 means for Linear
+
+Linear treats any response other than 200, and any response slower than 5 seconds, as a failed delivery. It retries a failed delivery up to 3 times, after 1 minute, 1 hour, and 6 hours, and may disable a webhook whose URL keeps failing; a disabled webhook has to be re-enabled by hand. An oversized body is the same on every retry, so a genuine oversized delivery is refused 4 times in total. Linear does not say how many failures lead to disabling.
+
+Before deployment, measure real payload sizes and decide between keeping 413 and answering an oversized body with 200 without reading or saving it. A 200 avoids retries and the risk of disabling, but the size check runs before the signature check, so the relay cannot tell whether such a body really came from Linear either way. Request comments are far smaller than the limit, so an oversized delivery is never one that should create work.
+
 ## Internal event format
 
 After a delivery passes every check and matches a registered request, the intake builds one `RelayCommentEvent` (`src/linear/event.ts`). Later stages read this shape instead of Linear's raw payload.
