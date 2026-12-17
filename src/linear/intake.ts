@@ -1,6 +1,7 @@
 import { renderRequestComment, type IntakeConfig, type RegisteredRequest } from "./config";
 import { readBodyWithLimit } from "./body";
 import { optionalIsoTime, type RelayCommentEvent } from "./event";
+import { confirmationRequestId, looksLikeConfirmation } from "./confirmation";
 import { looksLikeResult, parseResultComment, type ParsedResult } from "./result";
 import { verifyLinearSignature } from "./signature";
 
@@ -18,7 +19,9 @@ import { verifyLinearSignature } from "./signature";
  *      -> 200 once saved, 503 if saving fails or does not finish in time
  *   5'. A reply whose first line is a review result header is checked
  *      against the saved request instead (see ./result.ts and
- *      docs/dispatch.md) -> 200 with the result outcome, 503 on failure
+ *      docs/dispatch.md) -> 200 with the result outcome, 503 on failure.
+ *      A PM confirmation reply (./confirmation.ts) is only recorded
+ *      (ignored, confirmation_reply) and never changes the sequence
  *
  * Nothing before step 1 passes is used as data, and nothing is saved or
  * sent for a request answered with 400, 401, or 413. An accepted delivery is
@@ -43,7 +46,8 @@ export type IgnoreReason =
   | "general_comment"
   | "unknown_request"
   | "request_inactive"
-  | "request_expired";
+  | "request_expired"
+  | "confirmation_reply";
 
 export type HoldReason =
   | "ambiguous_source"
@@ -62,7 +66,8 @@ export type ResultHoldReason =
   | "result_order_invalid"
   | "result_before_send"
   | "result_after_close"
-  | "duplicate_result";
+  | "duplicate_result"
+  | "sequence_limit";
 
 export interface IntakeClaim {
   requestId: string;
@@ -221,8 +226,15 @@ export function classifyEvent(
   const { parent } = data;
   if (typeof parentId === "string" && parentId !== "") {
     // A reply. Only one whose first line is a result header is looked at
-    // further; every other reply is ignored as before.
-    if (!looksLikeResult(body)) return { kind: "ignore", reason: "not_top_level", commentId };
+    // further. A PM confirmation reply is recorded under its own reason and
+    // never reaches the result check, so it cannot change the sequence;
+    // every other reply is ignored as before.
+    if (!looksLikeResult(body)) {
+      if (looksLikeConfirmation(body)) {
+        return { kind: "ignore", reason: "confirmation_reply", requestId: confirmationRequestId(body) ?? undefined, commentId };
+      }
+      return { kind: "ignore", reason: "not_top_level", commentId };
+    }
     const requestId = parseResultHeaderRequestId(body);
     const request = config.requests.find((r) => r.requestId === requestId);
     if (!request) return { kind: "ignore", reason: "unknown_request", requestId, commentId };

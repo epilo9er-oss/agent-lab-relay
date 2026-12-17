@@ -2,3 +2,8 @@
 # The local mock needs no secrets today. Every value here is fake and must
 # never be replaced with a real credential in this file.
 MOCK_WEBHOOK_SECRET=fake-local-secret-not-for-production
+# Names a deployment would use for the Grok routine (AGE-29). The local mock
+# does not read them: it uses the synthetic connection in src/bots/mock-grok.ts.
+# A real key belongs in Workers Secrets (`wrangler secret put`), never here.
+GROK_WEBHOOK_URL=https://grok-routine.invalid/v1/review-request
+GROK_WEBHOOK_KEY=fake-grok-key-not-a-credential

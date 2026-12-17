@@ -9,7 +9,7 @@ This note covers how the relay sends a saved review request at most once, what h
 - If it is unclear whether a send arrived, the relay never sends again on its own. A person checks instead.
 - A late answer never overwrites a stored result or a later state.
 - The result sequence only goes up, by one, together with storing a request's first valid result.
-- Nothing here names a bot, an address, a credential, or a call format. A sender for a particular bot implements `DispatchSender` (`src/dispatch.ts`) separately; this change adds none.
+- Nothing here names a bot, an address, a credential, or a call format. A sender for a particular bot implements `DispatchSender` (`src/dispatch.ts`) separately; the Grok adapter and the routing by target are described in [bots-and-signal.md](bots-and-signal.md).
 
 ## Request states
 
@@ -125,7 +125,7 @@ A result is a reply under the request comment whose first line is a review resul
 검토 결과: <non-empty text>
 ```
 
-The name and role are not checked; on a shared account they prove nothing about the author. Any other reply is still ignored as `not_top_level`.
+The name and role are not checked; on a shared account they prove nothing about the author. A PM confirmation reply (first line `[… | … | PM 확인 · 요청 R-…]`) is recorded as `ignored` (`confirmation_reply`) and never reaches these checks. Any other reply is still ignored as `not_top_level`.
 
 ### Checks
 
@@ -152,8 +152,9 @@ A result that fails a check changes no state and is not counted as a candidate.
 | A different valid result on an `expired`, `cancelled` or `held` request | Keep that state and its `check_reason`; record the second ID and the time in `conflict_result_id` / `conflict_at`; answer `held` (`duplicate_result`) | unchanged |
 | A valid result for a request still `pending` | Hold it (`result_before_send`) and remove the reservation so it is never sent | unchanged |
 | A valid result after the request closed (`expired`, `cancelled`, `held`) | `held` (`result_after_close`) | unchanged |
+| A valid new result while the sequence is at `Number.MAX_SAFE_INTEGER` | Nothing is confirmed or recorded; `held` (`sequence_limit`) | unchanged |
 
-The same result comment again is always `duplicate` and changes nothing; a different one is always `held` (`duplicate_result`). Every valid result comment is kept in `result_candidates`, which is how a second result is noticed even when it arrives before the first is confirmed. The sequence lives in `result_signal` (one row, starts at 0, `CHECK (seq >= 0)`). The only statement that changes it is `UPDATE result_signal SET seq = seq + 1`, run in the same transaction that sets `first_result_id`; no code lowers it. This change does not publish the sequence anywhere.
+The same result comment again is always `duplicate` and changes nothing; a different one is always `held` (`duplicate_result`). Every valid result comment is kept in `result_candidates`, which is how a second result is noticed even when it arrives before the first is confirmed. The sequence lives in `result_signal` (one row, starts at 0, `CHECK (seq >= 0)`). The only statement that changes it is `UPDATE result_signal SET seq = seq + 1`, run in the same transaction that sets `first_result_id`; no code lowers it. `GET /v1/muse/signal` publishes it (see [bots-and-signal.md](bots-and-signal.md)).
 
 ## Not covered here
 

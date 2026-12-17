@@ -80,11 +80,15 @@ question=<the approved one-line question>
 
 ### Send step and review results (mock)
 
-Receiving a request never sends it. The Durable Object alarm sends due requests from their saved reservations, and only the run whose conditional update moves a request from `pending` to `sending` may send it. That update commits before the send starts. In local mock mode (`RELAY_DISPATCH=mock` in `wrangler.jsonc`) the only sender is an in-process mock that records the send in SQLite and makes no network call; tests run with sending off and drive it explicitly.
+Receiving a request never sends it. The Durable Object alarm sends due requests from their saved reservations, and only the run whose conditional update moves a request from `pending` to `sending` may send it. That update commits before the send starts. In local mock mode (`RELAY_DISPATCH=mock` in `wrangler.jsonc`) requests go through the Grok Bot adapter with a synthetic connection, and the HTTP request is recorded in SQLite instead of being made; tests run with sending off and drive it explicitly.
 
 A send that fails, loses its answer, or gets no valid result within 10 minutes becomes `needs_check` and is never sent again automatically. A reply under the request comment whose first line is a review result header is checked against the saved request; the first valid result is stored together with a +1 on the result sequence, a repeat is ignored, and a second different result holds the request without changing the sequence.
 
 [docs/dispatch.md](docs/dispatch.md) has the state table, the SQL of the send right, and the result rules.
+
+### Grok sender and Muse signal (mock)
+
+The Grok adapter sends only the v1 `review_request` references (request, issue, comment, root, expiry) to a fixed URL with a Bearer key kept as a Workers Secret. HTTP 200 is recorded as accepted, not done; a refusal or rate limit is held; a lost answer needs a check. `GET /v1/muse/signal` returns only `{"v":1,"seq":N}` with `Cache-Control: no-store` and limits excessive reads. Muse's confirmation reply uses its own first line and never changes the sequence. Details: [docs/bots-and-signal.md](docs/bots-and-signal.md).
 
 ### Offline runs
 
@@ -102,10 +106,12 @@ After `npm ci`, the mock needs no network access. Running `wrangler dev` directl
 
 | Path | Purpose |
 | --- | --- |
-| `src/index.ts` | Worker routes: `/health`, `/v1/linear/events`, `/mock/events`, `/mock/notify` |
+| `src/index.ts` | Worker routes: `/health`, `/v1/linear/events`, `/v1/muse/signal`, `/mock/events`, `/mock/notify` |
+| `src/bots/` | Bot connections by target label, the Grok Bot adapter, and its synthetic mock connection |
+| `src/muse-signal.ts` | `GET /v1/muse/signal`: the public sequence (`v`, `seq` only) |
 | `src/relay-store.ts` | `RelayStore` Durable Object: SQLite `events` table, the intake's requests, dispatch reservations and receipts, the send step (alarm, send right, attempts), results and the result sequence |
 | `src/dispatch.ts` | Bot-independent send types: the reference passed to a sender, send outcomes, request states |
-| `src/linear/` | Webhook intake: body-size limit, signature check, scope filter, internal event format, review result parsing, approved-request config, mock fixture |
+| `src/linear/` | Webhook intake: body-size limit, signature check, scope filter, internal event format, review result and PM confirmation parsing, approved-request config, mock fixture |
 | `src/outbound.ts` | The only place outbound requests may go through; it blocks every request |
 | `test/setup.ts` | Fails any test that tried a real network request (attempts are recorded by the miniflare outbound service in `vitest.config.ts`) |
 | `scripts/dev.mjs` | Cross-platform `npm run dev` wrapper that turns off Wrangler's own outbound requests |
@@ -150,6 +156,10 @@ npm run dev     # http://127.0.0.1:8787 에서 로컬 서버 실행
 ### 발송 단계와 검토 결과 (모의)
 
 요청을 받는 것만으로는 발송하지 않습니다. Durable Object 알람이 저장된 예약을 기준으로 발송하며, 조건부 갱신으로 `pending`을 `sending`으로 바꾼 실행만 발송권을 얻습니다. 이 갱신은 발송 전에 커밋됩니다. 로컬 모의 모드의 발송기는 SQLite에 기록만 하는 내부 모의 발송기이며 네트워크를 쓰지 않습니다. 발송 실패, 응답 유실, 10분 안에 유효한 결과가 없는 경우는 `needs_check`로 남기고 자동 재발송하지 않습니다. 원댓글 아래의 결과 답글은 저장된 요청과 대조하며, 최초 유효 결과 ID와 순번 +1을 한 트랜잭션으로 저장합니다. 같은 결과의 재전달은 무시하고, 다른 결과가 또 오면 순번을 바꾸지 않고 보류합니다. 자세한 내용은 [docs/dispatch.md](docs/dispatch.md)에 있습니다.
+
+### Grok 발송과 Muse 순번 (모의)
+
+Grok 어댑터는 v1 `review_request`의 요청·이슈·원댓글·루트·만료 참조만 고정 URL로 보내며, Bearer 키는 Workers Secret으로 분리합니다. HTTP 200은 완료가 아니라 접수로 기록하고, 거절과 한도 초과는 보류, 응답 유실은 확인 필요로 남깁니다. 로컬 모의 모드에서는 HTTP 요청을 실제로 보내지 않고 SQLite에 기록만 합니다. `GET /v1/muse/signal`은 `{"v":1,"seq":N}`만 `Cache-Control: no-store`로 반환하고 과도한 조회를 제한합니다. Muse의 확인 답글은 별도 첫 줄(`PM 확인`)을 써서 순번을 바꾸지 않습니다. 자세한 내용은 [docs/bots-and-signal.md](docs/bots-and-signal.md)에 있습니다.
 
 ### 오프라인 실행
 

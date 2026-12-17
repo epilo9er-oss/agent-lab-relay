@@ -2,6 +2,7 @@ import { OutboundBlockedError, sendOutbound } from "./outbound";
 import type { MockEventInput } from "./relay-store";
 import { handleLinearEvent, type IntakeStore } from "./linear/intake";
 import { MOCK_INTAKE_CONFIG } from "./linear/mock-fixture";
+import { handleMuseSignal, MUSE_SIGNAL_PATH } from "./muse-signal";
 
 export { RelayStore } from "./relay-store";
 
@@ -54,6 +55,13 @@ export default {
         submitResult: (result) => getStore(env).submitResult(result),
       };
       return handleLinearEvent(request, { config: MOCK_INTAKE_CONFIG, store, now: Date.now });
+    }
+
+    // Muse's public sequence. Like the intake, it exists only in local mock
+    // mode until a deployment is approved; in any other mode it is 404.
+    if (url.pathname === MUSE_SIGNAL_PATH) {
+      if (env.RELAY_MODE !== LOCAL_MOCK_MODE) return json({ error: "not_found" }, 404);
+      return handleMuseSignal(request, { readSignal: (now) => getStore(env).readSignal(now) }, Date.now);
     }
 
     if (url.pathname === "/mock/events") {

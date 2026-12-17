@@ -1,0 +1,112 @@
+# Grok sender and Muse signal
+
+This note covers how the relay reaches each reviewer bot: the Grok Bot adapter (the relay calls Grok) and the Muse signal (Muse reads a number from the relay). It applies to local mock mode. Every value in the code and tests is synthetic, and nothing here makes a network call.
+
+## Common processing and bot adapters
+
+| Layer | Where | Knows about |
+| --- | --- | --- |
+| Common processing | `src/linear/`, `src/relay-store.ts`, `src/dispatch.ts` | Linear signature and time, approved scope, duplicates, send right, request states, results and the sequence. No bot address, key or call format |
+| Connections | `src/bots/connections.ts` | How each registered target label is reached: `webhook` (the relay calls it) or `signal` (it reads `GET /v1/muse/signal`) |
+| Grok adapter | `src/bots/grok.ts` | Grok's v1 `review_request` body, its fixed URL and Bearer key, and how to read its HTTP answer |
+
+Organisational roles (PM, reviewer, co-COO) are not in the code. They live in the role table and approval records, so a role change does not change a connection, and a connection change does not hand an open request to another bot.
+
+A label is sent to only if it is a `webhook` connection with an adapter. Any other label (including `Muse`, or a label with no entry) is refused before any call and the request is `held` with `refused:no_connection`.
+
+Adding a bot later means one entry in `BOT_CONNECTIONS` and, for a webhook bot, one adapter implementing `DispatchSender`. There is no generic framework, no bridge, no scheduled AI run and no Linear polling.
+
+## Grok sender
+
+### What is sent
+
+The store decides whether a request may be sent (registered, active, unexpired, and only the run that wins the send right). The adapter then makes one `POST`:
+
+```json
+{
+  "v": 1,
+  "kind": "review_request",
+  "request_id": "R-0000-0001",
+  "issue": "00000000-0000-4000-8000-0000000000a1",
+  "comment_id": "00000000-0000-4000-8000-000000000001",
+  "thread_root_id": "00000000-0000-4000-8000-000000000001",
+  "expires_at": "2099-12-31T14:59:00.000Z"
+}
+```
+
+Only these seven fields, copied one by one. No comment text, no question, no target label, no attempt ID and no secret. `issue` is the issue UUID the relay verified the request comment on. Grok looks everything up again through its own authenticated Linear connection; the body only says where to look.
+
+Headers: `content-type: application/json` and `authorization: Bearer <key>`. Redirects are not followed (`redirect: "manual"`), so the key cannot be forwarded elsewhere.
+
+### URL and key
+
+| Value | Kind | Name a deployment would use |
+| --- | --- | --- |
+| Grok routine URL | Plain variable, fixed per deployment | `GROK_WEBHOOK_URL` |
+| Grok Bearer key | Workers Secret | `GROK_WEBHOOK_KEY` |
+| Linear signing secret | Workers Secret, separate from the Grok key | (registered with the intake scope) |
+
+The URL is never taken from an event, a comment or a reference. `validateGrokConnection` requires `https`, no user info and no fragment in the URL, and a key of at least 16 characters without whitespace; its error message never contains the key.
+
+No real value is in this repository. Local mock mode uses `MOCK_GROK_CONNECTION` (`src/bots/mock-grok.ts`): a `.invalid` URL and a fake key. Registering real values (`wrangler secret put`) is a deployment step and is not part of this change.
+
+### What the answer means
+
+| Answer | Outcome | Request state |
+| --- | --- | --- |
+| HTTP 200 | accepted | `acknowledged`. Not a result and not proof that work started; the sequence does not move |
+| HTTP 429 | refused, `rate_limited` | `held` (`refused:rate_limited`) |
+| Any other 4xx or 5xx | refused, `http_<status>` | `held` (`refused:http_<status>`) |
+| Any other status (other 2xx, 1xx, 3xx) | unknown, `unexpected_status_<status>` | `needs_check` |
+| Transport error, connection lost | unknown, `send_failed` | `needs_check` |
+| No answer within the send timeout (10 s) | unknown, `send_timeout` | `needs_check` |
+
+None of these sends again. `held` and `needs_check` both wait for a person; a valid result that still arrives before expiry is matched as before (see docs/dispatch.md).
+
+### Real sending stays off
+
+The only transport the relay uses is the recording transport in `RelayStore.mockSender`: it writes the request to the `mock_sends` table (the key replaced by `Bearer [redacted]`) and answers 200. `src/` has no `fetch` call, and `src/outbound.ts` still blocks every outbound request. Tests also fail on any request that reaches the network boundary (`test/setup.ts`).
+
+## Muse signal
+
+### `GET /v1/muse/signal`
+
+```json
+{"v":1,"seq":42}
+```
+
+| Rule | How |
+| --- | --- |
+| Only `v` and `seq` | The 200 body is built from those two fields only. No pending flag, issue, comment or account ID, comment text or key |
+| `seq` is a non-negative safe integer | Checked before every answer; anything else is 503 (`signal_unavailable`) and Muse keeps its last good value. The store also stops at `Number.MAX_SAFE_INTEGER`: a result that would go past it is held (`sequence_limit`) without changing anything |
+| Not cached | `Cache-Control: no-store` on every answer, including errors |
+| Excessive polling limited | A token bucket in the Durable Object: 5 reads at once, one more every 12 s. Over the limit: 429 with `Retry-After`. A refused read touches no table. Muse's 60 s polling uses one read a minute |
+| Read only | Reading never changes the sequence |
+| Other methods | 405 with `Allow: GET`. The query string is ignored |
+
+Like the intake, the route exists only in local mock mode until a deployment is approved; in any other mode it is 404 and opens no store.
+
+The bucket is global for the environment (one Durable Object) and lives in memory, so it starts full after a restart. It protects the relay's cost and the free-tier limits, but a flood from someone else can also delay Muse's reads; Muse then keeps its last value and reads again later.
+
+### Muse's confirmation reply does not change the sequence
+
+After checking a Grok result, Muse leaves one reply in the same thread. Its first line uses the work type `PM 확인`, never `검토 결과`:
+
+```text
+[Muse | 공동 COO · PM | PM 확인 · 요청 R-0000-0001]
+```
+
+| First line, third field | Parser | Handling |
+| --- | --- | --- |
+| `검토 결과 · 요청 R-…` | `src/linear/result.ts` | Checked as a review result |
+| `PM 확인 · 요청 R-…` | `src/linear/confirmation.ts` | Recorded as `ignored` (`confirmation_reply`); never a result, never changes the sequence or the request |
+| Anything else | | Ignored as an ordinary reply (`not_top_level`) |
+
+The two patterns cannot both match one line, and the tests check near misses such as `검토 결과 확인 · 요청` (neither). A Muse reply that reused the result header would be counted as a second valid result and stop the request (`duplicate_result_held`); a test shows this, which is why the work types must stay apart.
+
+## Not covered here
+
+- Real Grok calls, the real URL and key, webhook registration and deployment.
+- Whether Grok's routine answers 200 immediately, and its real error codes.
+- A platform-level rate limit (for example a Cloudflare rate-limiting rule in front of the Worker); the bucket above still costs one Durable Object request per read.
+- Muse's own hook state (`seen`, `processed`), its ledger and the report to the first conversation.

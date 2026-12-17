@@ -7,6 +7,9 @@ import {
   type RequestStatus,
   type SendOutcome,
 } from "./dispatch";
+import { routeByTarget } from "./bots/connections";
+import { createGrokSender, type HttpTransport } from "./bots/grok";
+import { MOCK_GROK_CONNECTION } from "./bots/mock-grok";
 import type { RegisteredRequest } from "./linear/config";
 import type {
   ClaimOutcome,
@@ -424,21 +427,78 @@ export class RelayStore extends DurableObject<Env> {
     return this.env.RELAY_MODE === "local-mock" && this.env.RELAY_DISPATCH === "mock";
   }
 
-  /** Sender that records a synthetic send in SQLite. It makes no network call. */
-  mockSender(now: () => number = Date.now): DispatchSender {
+  /**
+   * Local mock sender. Each reference goes through the real per-bot routing
+   * and the Grok adapter, with the synthetic connection, but the HTTP
+   * request is handed to a recording transport instead of the network: it
+   * is written to SQLite (key redacted) and answered with `answer` (200 by
+   * default). It makes no network call.
+   */
+  mockSender(now: () => number = Date.now, answer: () => Response = () => new Response(null, { status: 200 })): DispatchSender {
     const sql = this.sql;
     return {
-      async send(ref: DispatchRef): Promise<SendOutcome> {
-        sql.exec(
-          `INSERT INTO mock_sends (request_id, attempt_id, sent_at, ref) VALUES (?, ?, ?, ?)`,
-          ref.requestId,
-          ref.attemptId,
-          new Date(now()).toISOString(),
-          JSON.stringify(ref),
-        );
-        return { kind: "acknowledged" };
+      send(ref: DispatchRef): Promise<SendOutcome> {
+        const record: HttpTransport = async (url, init) => {
+          const headers = new Headers(init.headers);
+          sql.exec(
+            `INSERT INTO mock_sends (request_id, attempt_id, sent_at, ref) VALUES (?, ?, ?, ?)`,
+            ref.requestId,
+            ref.attemptId,
+            new Date(now()).toISOString(),
+            JSON.stringify({
+              url,
+              method: init.method ?? "GET",
+              contentType: headers.get("content-type"),
+              // Never stored: only whether a Bearer key was attached.
+              authorization: headers.get("authorization")?.startsWith("Bearer ") ? "Bearer [redacted]" : null,
+              body: typeof init.body === "string" ? JSON.parse(init.body) : null,
+            }),
+          );
+          return answer();
+        };
+        const adapters = { Grok: createGrokSender(MOCK_GROK_CONNECTION, record) };
+        return routeByTarget(adapters).send(ref);
       },
     };
+  }
+
+  /** What the local mock sender would have put on the wire, for tests and inspection. */
+  async mockSendRequests(): Promise<MockSendRequest[]> {
+    return this.sql
+      .exec<{ request_id: string; attempt_id: string; ref: string }>(
+        `SELECT request_id, attempt_id, ref FROM mock_sends ORDER BY seq`,
+      )
+      .toArray()
+      .map((r) => ({ requestId: r.request_id, attemptId: r.attempt_id, ...(JSON.parse(r.ref) as MockWire) }));
+  }
+
+  // ---------------------------------------------------------------------
+  // Muse signal (AGE-29)
+  // ---------------------------------------------------------------------
+
+  /** Reads allowed by the signal limiter right now (in this instance). */
+  private signalTokens = SIGNAL_BURST;
+  private signalRefilledAt = 0;
+
+  /**
+   * The current result sequence, for GET /v1/muse/signal, behind a global
+   * token bucket (SIGNAL_BURST reads, one more every SIGNAL_REFILL_MS). A
+   * refused read touches no table. Reading never changes anything.
+   */
+  async readSignal(now: number = Date.now()): Promise<SignalRead> {
+    if (this.signalRefilledAt === 0) this.signalRefilledAt = now;
+    const refill = Math.floor(Math.max(0, now - this.signalRefilledAt) / SIGNAL_REFILL_MS);
+    if (refill > 0) {
+      this.signalTokens = Math.min(SIGNAL_BURST, this.signalTokens + refill);
+      this.signalRefilledAt += refill * SIGNAL_REFILL_MS;
+    }
+    if (this.signalTokens < 1) {
+      const retryAfterMs = this.signalRefilledAt + SIGNAL_REFILL_MS - now;
+      return { ok: false, retryAfterSeconds: Math.max(1, Math.ceil(retryAfterMs / 1000)) };
+    }
+    this.signalTokens--;
+    const seq = this.sql.exec<{ seq: number }>(`SELECT seq FROM result_signal WHERE id = 1`).one().seq;
+    return { ok: true, seq };
   }
 
   private defaultDeps(): DispatchDeps {
@@ -628,8 +688,8 @@ export class RelayStore extends DurableObject<Env> {
         label = reason;
       } else {
         status = "needs_check";
-        reason = outcome.reason;
-        label = outcome.reason;
+        reason = outcome.reason.slice(0, 100);
+        label = reason;
       }
       const applied = this.sql
         .exec(
@@ -894,6 +954,13 @@ export class RelayStore extends DurableObject<Env> {
     }
     if (written < original) return held("result_order_invalid");
 
+    // The published sequence must stay a non-negative safe integer. At the
+    // limit nothing is confirmed or recorded; the result is held instead.
+    const current = this.sql.exec<{ seq: number }>(`SELECT seq FROM result_signal WHERE id = 1`).one().seq;
+    if (!(current < Number.MAX_SAFE_INTEGER) && q.first_result_id !== sub.resultCommentId) {
+      return held("sequence_limit");
+    }
+
     // A valid result. The same confirmed comment again changes nothing.
     if (q.first_result_id === sub.resultCommentId) return { outcome: "duplicate" };
     const isNew =
@@ -1064,6 +1131,25 @@ export class RelayStore extends DurableObject<Env> {
       .one();
     return row.n;
   }
+}
+
+/** Signal limiter: reads allowed at once, and one more read per interval. */
+export const SIGNAL_BURST = 5;
+export const SIGNAL_REFILL_MS = 12_000;
+
+export type SignalRead = { ok: true; seq: number } | { ok: false; retryAfterSeconds: number };
+
+interface MockWire {
+  url: string;
+  method: string;
+  contentType: string | null;
+  authorization: string | null;
+  body: Record<string, string | number> | null;
+}
+
+export interface MockSendRequest extends MockWire {
+  requestId: string;
+  attemptId: string;
 }
 
 /** alarm() re-arms itself at most this many times in a row after throwing. */
