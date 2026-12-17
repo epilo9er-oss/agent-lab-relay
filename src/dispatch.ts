@@ -31,12 +31,18 @@ export interface DispatchRef {
  *   is not a result, and not proof that work started.
  * - `refused`: the target answered and clearly did not accept it (refusal,
  *   rate limit, explicit failure). The request is held for an operator.
+ * - `unknown`: the target answered, but the answer does not say whether the
+ *   request was accepted (for HTTP, an unexpected status). Handled like a
+ *   lost response: `needs_check`, never sent again on its own.
  *
  * A thrown error or a timeout means the outcome is unknown (the request may
  * or may not have arrived); the store then marks the request `needs_check`
  * and never sends it again on its own.
  */
-export type SendOutcome = { kind: "acknowledged" } | { kind: "refused"; reason: string };
+export type SendOutcome =
+  | { kind: "acknowledged" }
+  | { kind: "refused"; reason: string }
+  | { kind: "unknown"; reason: string };
 
 export interface DispatchSender {
   send(ref: DispatchRef): Promise<SendOutcome>;
