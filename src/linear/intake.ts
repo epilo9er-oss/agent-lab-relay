@@ -1,0 +1,257 @@
+import { renderRequestComment, type IntakeConfig, type RegisteredRequest } from "./config";
+import { verifyLinearSignature } from "./signature";
+
+/**
+ * POST /v1/linear/events
+ *
+ * Order of checks, each on every delivery including retries:
+ *   1. Signature over the raw body bytes            -> 401 on failure
+ *   2. JSON shape and required envelope fields      -> 400 on failure
+ *   3. webhookTimestamp within 60,000 ms of now     -> 401 on failure
+ *   4. Approved source, workspace, Comment.create, issue, registered request
+ *      -> 200 with "ignored" or "held" when out of scope or ambiguous
+ *   5. Save the pending request and its dispatch reservation
+ *      -> 200 once saved, 503 if saving fails or does not finish in time
+ *
+ * Nothing before step 1 passes is used as data, and nothing is saved for a
+ * request answered with 400 or 401. The Linear-Delivery ID is kept only for
+ * tracking: whether a comment was already handled is decided by request ID
+ * and comment ID, never by the delivery ID alone.
+ */
+
+export const TIMESTAMP_TOLERANCE_MS = 60_000;
+/** Linear waits 5 s; saving must finish well before that. */
+export const DEFAULT_STORE_TIMEOUT_MS = 4_000;
+const MAX_DELIVERY_ID_LENGTH = 200;
+
+/** Short reason codes for deliveries that are answered 200 without a save. */
+export type IgnoreReason =
+  | "source_not_allowed"
+  | "organization_not_allowed"
+  | "not_comment"
+  | "not_create"
+  | "issue_not_allowed"
+  | "not_top_level"
+  | "general_comment"
+  | "unknown_request"
+  | "request_inactive"
+  | "request_expired";
+
+export type HoldReason =
+  | "ambiguous_source"
+  | "ambiguous_organization"
+  | "ambiguous_comment"
+  | "issue_mismatch"
+  | "request_mismatch"
+  | "conflicting_comment";
+
+export interface IntakeClaim {
+  requestId: string;
+  issueId: string;
+  commentId: string;
+  deliveryId: string;
+  receivedAt: string;
+}
+
+export type ClaimOutcome = "accepted" | "duplicate" | "reservation_restored" | "conflicting_comment";
+
+export interface IntakeReceipt {
+  deliveryId: string;
+  receivedAt: string;
+  outcome: "ignored" | "held";
+  reason: IgnoreReason | HoldReason;
+  requestId: string | null;
+  commentId: string | null;
+}
+
+/** Storage used by the intake. The Worker backs it with the RelayStore DO. */
+export interface IntakeStore {
+  /**
+   * Atomically fixes the comment as the request's comment and thread root,
+   * saves the pending request and its dispatch reservation, and records the
+   * receipt. Repeated calls for the same comment do not dispatch again.
+   */
+  claim(claim: IntakeClaim): Promise<{ outcome: ClaimOutcome }>;
+  /** Records why a delivery was answered 200 without creating work. */
+  recordReceipt(receipt: IntakeReceipt): Promise<void>;
+}
+
+export interface IntakeDeps {
+  config: IntakeConfig;
+  store: IntakeStore;
+  now: () => number;
+  storeTimeoutMs?: number;
+}
+
+type ResponseBody =
+  | { outcome: "accepted" | "duplicate"; reason?: "reservation_restored" }
+  | { outcome: "ignored"; reason: IgnoreReason }
+  | { outcome: "held"; reason: HoldReason }
+  | { error: string };
+
+function reply(body: ResponseBody, status: number): Response {
+  return Response.json(body, { status, headers: { "cache-control": "no-store" } });
+}
+
+class StoreTimeoutError extends Error {}
+
+async function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new StoreTimeoutError()), ms);
+  });
+  try {
+    return await Promise.race([work, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+type Classification =
+  | { kind: "ignore"; reason: IgnoreReason; requestId?: string; commentId?: string }
+  | { kind: "hold"; reason: HoldReason; requestId?: string; commentId?: string }
+  | { kind: "claim"; request: RegisteredRequest; commentId: string };
+
+const REQUEST_HEADER = /^\[Agent Lab \| review_request \| (R-\d{4}-\d{4})\]$/;
+
+/**
+ * Decides what an authenticated, well-formed, fresh event means. Pure:
+ * no storage, no clock other than `now`.
+ */
+export function classifyEvent(
+  event: Record<string, unknown>,
+  config: IntakeConfig,
+  now: number,
+): Classification {
+  const { webhookId, organizationId, type, action, data } = event;
+
+  if (typeof webhookId !== "string" || webhookId === "") return { kind: "hold", reason: "ambiguous_source" };
+  if (webhookId !== config.webhookId) return { kind: "ignore", reason: "source_not_allowed" };
+  if (typeof organizationId !== "string" || organizationId === "") {
+    return { kind: "hold", reason: "ambiguous_organization" };
+  }
+  if (organizationId !== config.organizationId) return { kind: "ignore", reason: "organization_not_allowed" };
+
+  if (type !== "Comment") return { kind: "ignore", reason: "not_comment" };
+  if (action !== "create") return { kind: "ignore", reason: "not_create" };
+
+  if (!isRecord(data)) return { kind: "hold", reason: "ambiguous_comment" };
+  const { id: commentId, issueId, body, parentId } = data;
+  if (typeof commentId !== "string" || commentId === "") return { kind: "hold", reason: "ambiguous_comment" };
+  if (typeof issueId !== "string" || issueId === "") return { kind: "hold", reason: "ambiguous_comment", commentId };
+  if (typeof body !== "string") return { kind: "hold", reason: "ambiguous_comment", commentId };
+  if (!config.allowedIssueIds.includes(issueId)) return { kind: "ignore", reason: "issue_not_allowed", commentId };
+
+  // Linear's schema makes parentId nullable (null for a root comment) and its
+  // documented Comment example omits the field, so a missing or null
+  // parentId is read as a top-level comment, unless a `parent` value says
+  // otherwise. An empty string or any other type is ambiguous. The real
+  // payload is to be checked in the stage 1 field test.
+  const { parent } = data;
+  if (typeof parentId === "string" && parentId !== "") return { kind: "ignore", reason: "not_top_level", commentId };
+  if (parentId !== undefined && parentId !== null) return { kind: "hold", reason: "ambiguous_comment", commentId };
+  if (parent !== undefined && parent !== null) return { kind: "hold", reason: "ambiguous_comment", commentId };
+
+  // Only CRLF becomes LF. Every other character is compared as written.
+  const text = body.replace(/\r\n/g, "\n");
+  const firstLine = text.split("\n", 1)[0] ?? "";
+  const header = REQUEST_HEADER.exec(firstLine);
+  if (!header) return { kind: "ignore", reason: "general_comment", commentId };
+  const requestId = header[1]!;
+
+  const request = config.requests.find((r) => r.requestId === requestId);
+  if (!request) return { kind: "ignore", reason: "unknown_request", requestId, commentId };
+  if (!request.active) return { kind: "ignore", reason: "request_inactive", requestId, commentId };
+  if (request.issueId !== issueId) return { kind: "hold", reason: "issue_mismatch", requestId, commentId };
+  if (now >= Date.parse(request.expiresAt)) return { kind: "ignore", reason: "request_expired", requestId, commentId };
+  if (text !== renderRequestComment(request)) return { kind: "hold", reason: "request_mismatch", requestId, commentId };
+
+  return { kind: "claim", request, commentId };
+}
+
+export async function handleLinearEvent(request: Request, deps: IntakeDeps): Promise<Response> {
+  if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405);
+
+  const rawBody = await request.arrayBuffer();
+  const signed = await verifyLinearSignature(
+    rawBody,
+    request.headers.get("linear-signature"),
+    deps.config.signingSecret,
+  );
+  if (!signed) return reply({ error: "invalid_signature" }, 401);
+
+  let event: unknown;
+  try {
+    event = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(rawBody));
+  } catch {
+    return reply({ error: "malformed_body" }, 400);
+  }
+  if (!isRecord(event)) return reply({ error: "malformed_body" }, 400);
+
+  const { webhookTimestamp } = event;
+  if (typeof webhookTimestamp !== "number" || !Number.isSafeInteger(webhookTimestamp)) {
+    return reply({ error: "malformed_timestamp" }, 400);
+  }
+  const now = deps.now();
+  if (Math.abs(now - webhookTimestamp) > TIMESTAMP_TOLERANCE_MS) {
+    return reply({ error: "stale_timestamp" }, 401);
+  }
+
+  const deliveryId = request.headers.get("linear-delivery");
+  if (!deliveryId || deliveryId.length > MAX_DELIVERY_ID_LENGTH) {
+    return reply({ error: "malformed_delivery_id" }, 400);
+  }
+
+  const receivedAt = new Date(now).toISOString();
+  const result = classifyEvent(event, deps.config, now);
+  const timeoutMs = deps.storeTimeoutMs ?? DEFAULT_STORE_TIMEOUT_MS;
+
+  try {
+    if (result.kind !== "claim") {
+      const outcome = result.kind === "ignore" ? "ignored" : "held";
+      await withDeadline(
+        deps.store.recordReceipt({
+          deliveryId,
+          receivedAt,
+          outcome,
+          reason: result.reason,
+          requestId: result.requestId ?? null,
+          commentId: result.commentId ?? null,
+        }),
+        timeoutMs,
+      );
+      return result.kind === "ignore"
+        ? reply({ outcome: "ignored", reason: result.reason }, 200)
+        : reply({ outcome: "held", reason: result.reason }, 200);
+    }
+
+    const { outcome } = await withDeadline(
+      deps.store.claim({
+        requestId: result.request.requestId,
+        issueId: result.request.issueId,
+        commentId: result.commentId,
+        deliveryId,
+        receivedAt,
+      }),
+      timeoutMs,
+    );
+    switch (outcome) {
+      case "accepted":
+        return reply({ outcome: "accepted" }, 200);
+      case "reservation_restored":
+        return reply({ outcome: "accepted", reason: "reservation_restored" }, 200);
+      case "duplicate":
+        return reply({ outcome: "duplicate" }, 200);
+      case "conflicting_comment":
+        return reply({ outcome: "held", reason: "conflicting_comment" }, 200);
+    }
+  } catch {
+    // Saving failed or did not finish in time. Nothing is reported as done,
+    // and a retry is checked again from step 1.
+    return reply({ error: "store_unavailable" }, 503);
+  }
+}

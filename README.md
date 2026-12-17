@@ -51,6 +51,31 @@ pgrep -af "wrangler|workerd" || echo "nothing running"
 
 Local Durable Object data lives in `.wrangler/` (git-ignored). Delete that folder to start from an empty store.
 
+### Linear webhook intake (mock)
+
+`POST /v1/linear/events` checks a Linear `Comment.create` webhook against one pre-registered review request. In local mock mode it uses the synthetic scope in `src/linear/mock-fixture.ts` (fake secret, fake IDs); in any other mode the route returns 404.
+
+| Check | Result |
+| --- | --- |
+| HMAC-SHA256 of the raw body does not match `Linear-Signature` | 401 |
+| Body is not JSON, `webhookTimestamp` is missing, or `Linear-Delivery` is missing | 400 |
+| `webhookTimestamp` is more than 60,000 ms from now (checked on every delivery) | 401 |
+| Other source, workspace, issue, event type, edit, delete, reply, general comment, unknown or expired request | 200 `ignored` |
+| A required value is missing or the comment does not match the registered text | 200 `held` |
+| First matching top-level comment | 200 `accepted`: pending request and dispatch reservation saved together |
+| The same comment again, under any delivery ID | 200 `duplicate`, nothing new dispatched |
+| Saving fails or takes longer than 4 s | 503 |
+
+The request comment must equal the registered text exactly after only CRLF is turned into LF:
+
+```text
+[Agent Lab | review_request | R-0000-0001]
+target=Grok
+question=<the approved one-line question>
+```
+
+Nothing is sent yet: the dispatch reservation is only stored.
+
 ### Offline runs
 
 `npm run dev` starts Wrangler through `scripts/dev.mjs`, which always sets:
@@ -67,8 +92,9 @@ After `npm ci`, the mock needs no network access. Running `wrangler dev` directl
 
 | Path | Purpose |
 | --- | --- |
-| `src/index.ts` | Worker routes: `/health`, `/mock/events`, `/mock/notify` |
-| `src/relay-store.ts` | `RelayStore` Durable Object with a SQLite `events` table and duplicate detection |
+| `src/index.ts` | Worker routes: `/health`, `/v1/linear/events`, `/mock/events`, `/mock/notify` |
+| `src/relay-store.ts` | `RelayStore` Durable Object: SQLite `events` table, plus the intake's requests, dispatch reservations, and receipts |
+| `src/linear/` | Webhook intake: signature check, scope filter, approved-request config, mock fixture |
 | `src/outbound.ts` | The only place outbound requests may go through; it blocks every request |
 | `test/setup.ts` | Fails any test that tried a real network request (attempts are recorded by the miniflare outbound service in `vitest.config.ts`) |
 | `scripts/dev.mjs` | Cross-platform `npm run dev` wrapper that turns off Wrangler's own outbound requests |
@@ -105,6 +131,10 @@ npm run dev     # http://127.0.0.1:8787 에서 로컬 서버 실행
 ```
 
 위의 영어 섹션에 있는 `curl` 명령으로 합성 데이터를 저장하고 조회할 수 있습니다. 서버는 `npm run dev`를 실행한 터미널에서 `Ctrl+C`로 종료하고, `pgrep -af "wrangler|workerd"`로 남은 프로세스가 없는지 확인합니다. 로컬 데이터는 git에서 제외된 `.wrangler/` 폴더에 저장됩니다.
+
+### Linear 웹훅 수신 (모의)
+
+`POST /v1/linear/events`는 Linear의 `Comment.create` 웹훅을 사전 등록한 검토 요청 한 건과 대조합니다. 원문 바이트 서명이 틀리거나 `webhookTimestamp`가 60,000ms를 넘게 차이 나면 401, 형식 오류는 400, 범위 밖 이벤트는 200으로 무시하거나 보류합니다. 처음 일치한 최상위 댓글만 발송 대기와 예약으로 저장하며, 저장에 실패하면 503을 반환합니다. 로컬 모의 모드에서만 동작하고 실제 발송은 하지 않습니다. 자세한 표는 위의 영어 섹션을 참고하세요.
 
 ### 오프라인 실행
 

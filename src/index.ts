@@ -1,11 +1,14 @@
 import { OutboundBlockedError, sendOutbound } from "./outbound";
 import type { MockEventInput } from "./relay-store";
+import { handleLinearEvent, type IntakeStore } from "./linear/intake";
+import { MOCK_INTAKE_CONFIG } from "./linear/mock-fixture";
 
 export { RelayStore } from "./relay-store";
 
 const STORE_NAME = "default";
 const LOCAL_MOCK_MODE = "local-mock";
 const MOCK_ROUTES = new Set(["/mock/events", "/mock/notify"]);
+const LINEAR_EVENTS_PATH = "/v1/linear/events";
 
 function json(body: unknown, status = 200): Response {
   return Response.json(body, { status });
@@ -36,6 +39,15 @@ export default {
     // attempting to send anything.
     if (MOCK_ROUTES.has(url.pathname) && env.RELAY_MODE !== LOCAL_MOCK_MODE) {
       return json({ error: "not_found" }, 404);
+    }
+
+    // Linear webhook intake. Until a deployment registers its own scope and
+    // signing secret, the route runs only in local mock mode against the
+    // synthetic fixture; in any other mode it does not exist.
+    if (url.pathname === LINEAR_EVENTS_PATH) {
+      if (env.RELAY_MODE !== LOCAL_MOCK_MODE) return json({ error: "not_found" }, 404);
+      const store: IntakeStore = getStore(env);
+      return handleLinearEvent(request, { config: MOCK_INTAKE_CONFIG, store, now: Date.now });
     }
 
     if (url.pathname === "/mock/events") {
