@@ -51,6 +51,7 @@ export default {
       const store: IntakeStore = {
         claim: (claim) => getStore(env).claim(claim),
         recordReceipt: (receipt) => getStore(env).recordReceipt(receipt),
+        submitResult: (result) => getStore(env).submitResult(result),
       };
       return handleLinearEvent(request, { config: MOCK_INTAKE_CONFIG, store, now: Date.now });
     }

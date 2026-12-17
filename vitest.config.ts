@@ -28,6 +28,10 @@ export default defineConfig({
           blockedOutbound.push(`${request.method} ${request.url}`);
           return new Response("Real network access is disabled in tests", { status: 599 });
         },
+        // Alarms must not send on their own during tests, whatever the real
+        // clock says: tests run the send step explicitly with injected
+        // clocks and senders (see test/dispatch.test.ts).
+        bindings: { RELAY_DISPATCH: "off" },
         serviceBindings: {
           // Test-only binding: returns and clears the recorded attempts.
           NET_GUARD() {

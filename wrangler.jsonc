@@ -10,7 +10,11 @@
   // turns off the request.cf data download and the banner. See README.
   "send_metrics": false,
   "vars": {
-    "RELAY_MODE": "local-mock"
+    "RELAY_MODE": "local-mock",
+    // Send step: "mock" lets the Durable Object alarm send due requests
+    // through the synthetic mock sender (no network). Any other value turns
+    // sending off. Only read when RELAY_MODE is "local-mock".
+    "RELAY_DISPATCH": "mock"
   },
   "durable_objects": {
     "bindings": [{ "name": "RELAY_STORE", "class_name": "RelayStore" }]

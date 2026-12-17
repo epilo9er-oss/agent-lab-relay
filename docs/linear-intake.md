@@ -78,13 +78,13 @@ After a delivery passes every check and matches a registered request, the intake
 | `kind` | yes | `"comment.create"` | `type` and `action` | any other type or action: 200 `ignored` |
 | `issueId` | yes | string | `data.issueId` | missing, null, or empty: 200 `held` (`ambiguous_comment`) |
 | `commentId` | yes | string | `data.id` | missing, null, or empty: 200 `held` (`ambiguous_comment`) |
-| `parentCommentId` | no | string or null | `data.parentId` | missing or null: `null`, a top-level comment (held if a `data.parent` value is present); empty string or another type: 200 `held`; a non-empty string: a reply, 200 `ignored` |
+| `parentCommentId` | no | string or null | `data.parentId` | missing or null: `null`, a top-level comment (held if a `data.parent` value is present); empty string or another type: 200 `held`; a non-empty string: a reply, 200 `ignored` unless its first line is a review result header (see [dispatch.md](dispatch.md)) |
 | `body` | yes | string, as delivered | `data.body` | not a string: 200 `held` (`ambiguous_comment`) |
 | `webhookTimestamp` | yes | integer, ms since the epoch | `webhookTimestamp` | missing, null, or not an integer: 400; more than 60 s from now: 401 |
 | `eventCreatedAt` | no | ISO 8601 string or null | top-level `createdAt` | missing, null, or unparseable: `null`. Informational only; no decision uses it |
 | `receivedAt` | yes | ISO 8601 string | relay clock | always set |
 
-Only top-level registered request comments become events today, so `parentCommentId` is always `null`. The field is part of the shape so that reply handling, a later step, does not need a new format.
+Two kinds of comment become events: top-level registered request comments (`parentCommentId` is `null`) and replies whose first line is a review result header (`parentCommentId` is the request comment). Result handling is described in [dispatch.md](dispatch.md).
 
 Other payload fields, such as `actor`, `url`, and `data.userId`, are not copied into the event.
 

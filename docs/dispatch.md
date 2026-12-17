@@ -1,0 +1,151 @@
+# Send step, failures, and review results
+
+This note covers how the relay sends a saved review request at most once, what happens when sending fails, and how review results and the result sequence are stored. It applies to local mock mode. All IDs in the code and tests are synthetic, and the only sender is an in-process mock that makes no network call.
+
+## Principles
+
+- Receiving a request never sends it. The intake saves a pending request and a one-shot reservation; the internal event and the `onEvent` hook are for observation only.
+- Sending is driven by the saved reservation and the Durable Object alarm. Only the run that wins a conditional update gets the send right, and that update commits before the send starts. No transaction is open during a network call.
+- If it is unclear whether a send arrived, the relay never sends again on its own. A person checks instead.
+- A late answer never overwrites a stored result or a later state.
+- The result sequence only goes up, by one, together with storing a request's first valid result.
+- Nothing here names a bot, an address, a credential, or a call format. A sender for a particular bot implements `DispatchSender` (`src/dispatch.ts`) separately; this change adds none.
+
+## Request states
+
+| State | Entered when | Next |
+| --- | --- | --- |
+| `pending` | The intake saved the request and its reservation | The alarm claims the send right, or a re-check cancels or expires it |
+| `sending` | One run's conditional update won the send right | One send call. The outcome is applied only if the row is still in this state for this attempt |
+| `acknowledged` | The sender reported acceptance (for HTTP, a 200) | Wait for a result. Acceptance is not a result |
+| `needs_check` | The send failed, its answer was lost or timed out, the send was cut off (restart, or its outcome could not be saved), or no valid result came within 10 minutes of sending | No automatic resend. A valid result before expiry is still matched |
+| `held` | The target refused, or a result arrived for a request that was never sent | An operator looks at it |
+| `result_confirmed` | The first valid result was stored and the sequence went up | Later results are compared against it |
+| `duplicate_result_held` | A second, different valid result was found | Both IDs are kept; automatic handling stops |
+| `expired` | The registered expiry passed before a result | No new send and no sequence change |
+| `cancelled` | The request was no longer registered or active at send time | No send |
+
+`check_reason` records why a request left the normal path (for example `send_failed`, `send_timeout`, `send_interrupted`, `no_result_in_window`, `refused:<reason>`, `request_expired`, `result_before_send`, `duplicate_result`). An earlier reason is kept when a later state change happens.
+
+## How the send right is claimed
+
+The alarm handler runs `dispatchDue`. In one synchronous transaction (transaction A) it:
+
+1. Sweeps stale states: a `sending` row whose attempt is not running in this instance becomes `needs_check` (`send_interrupted`); an `acknowledged` row 10 minutes after sending becomes `needs_check` (`no_result_in_window`); a `pending`, `acknowledged` or `needs_check` row past its expiry becomes `expired`.
+2. Reads due reservations of `pending` requests.
+3. Re-checks each one right before sending: still registered, still active, and not expired (the earlier of the registered and the stored expiry). Otherwise it becomes `cancelled` or `expired` and its reservation is removed.
+4. Claims the send right with a conditional update and uses up the reservation:
+
+```sql
+UPDATE intake_requests
+SET status = 'sending', send_attempt_id = :attempt, send_started_at = :now, state_changed_at = :now
+WHERE request_id = :request AND status = 'pending'
+RETURNING request_id;
+-- only if exactly one row came back:
+DELETE FROM dispatch_reservations WHERE request_id = :request;
+INSERT INTO dispatch_attempts (attempt_id, request_id, started_at) VALUES (:attempt, :request, :now);
+```
+
+Transaction A commits. The attempt is then marked as running in memory before the first `await`, and the send call starts outside any transaction, with a timeout (10 s by default).
+
+When the send call ends, transaction B applies the outcome only if the request is still `sending` for the same attempt:
+
+```sql
+UPDATE intake_requests
+SET status = :next, check_reason = :reason, state_changed_at = :now, acknowledged_at = ...
+WHERE request_id = :request AND status = 'sending' AND send_attempt_id = :attempt
+RETURNING request_id;
+```
+
+If no row comes back, the answer is late (for example a result already confirmed the request). It is written to `dispatch_attempts` with `late = 1` and changes nothing else.
+
+Why this sends at most once:
+
+- A Durable Object runs one synchronous transaction at a time, so two alarm runs cannot both read the row as `pending` and both update it. The conditional update states the rule explicitly and stays correct if the code around it changes.
+- The reservation is deleted in the same transaction as the claim, and reservations are restored only while the request is `pending`, so a redelivered request comment cannot bring a sent request back.
+- A run that finds another run's send still in flight in this instance leaves it alone. A `sending` row with no live send can only come from a restart or a failed save of the outcome; it becomes `needs_check`, never a resend. The design accepts that one request may then be held although it did arrive, in exchange for no duplicate.
+
+### Alarm scheduling
+
+A Durable Object has one alarm. After each intake save, send pass, and result, the store sets the alarm to the earliest of: a pending reservation's due time, the end of a sent request's 10-minute window, a cut-off send (now), and the expiry of any open request; or clears it when nothing is open. There is no fixed polling interval. A redelivered request comment also re-arms the alarm, so a lost alarm is repaired the same way as a lost reservation.
+
+Sending is on only when `RELAY_MODE` is `local-mock` and `RELAY_DISPATCH` is `mock` (set in `wrangler.jsonc`). Tests run with `RELAY_DISPATCH=off` so real-time alarms never fire on their own, and drive `dispatchDue` with injected clocks and senders.
+
+## Failure cases
+
+| Case | Result |
+| --- | --- |
+| The same request comment again, under any delivery ID, before or after sending | `duplicate`; still one send |
+| Several alarm runs at once | One run sends; the others see the live send and do nothing |
+| A reservation lost while `pending` | Restored by the next redelivery; then one send |
+| Request deactivated or expired before its alarm | `cancelled` or `expired`; no send |
+| The send call throws | `needs_check` (`send_failed`); no resend |
+| No answer before the timeout | `needs_check` (`send_timeout`); a later answer is ignored |
+| The target refuses | `held` (`refused:<reason>`) |
+| The instance restarts during a send, or the outcome cannot be saved | Next sweep: `needs_check` (`send_interrupted`); no resend |
+| No valid result within 10 minutes of sending | `needs_check` (`no_result_in_window`); a valid result before expiry still confirms |
+| A result arrives before the send call answers | The result confirms; the late answer is recorded as late and changes nothing |
+
+### Save timeout with a late commit (AGE-27 follow-up)
+
+The intake answers 503 if saving takes more than 4 s, but the save itself is not cancelled and may still commit. Then the pending request and its reservation exist although Linear saw a failure.
+
+- If Linear retries in time, the retry is a `duplicate` (200). The reservation is not duplicated.
+- If the retry is refused by the 60-second timestamp check, or never comes, the saved reservation is still sent once by the alarm.
+- Either order of retry and alarm gives exactly one send (tested both ways).
+
+So a late commit can lead to a send that Linear's delivery log shows as failed, but never to two sends. Whether to send in that case or to hold it is a policy choice left open (see below).
+
+## Review results
+
+A result is a reply under the request comment whose first line is a review result header:
+
+```text
+[<name> | <role> | 검토 결과 · 요청 R-0000-0001]
+요청 ID: R-0000-0001
+원댓글 ID: <request comment ID>
+상태: 완료
+검토 결과: <non-empty text>
+```
+
+The name and role are not checked; on a shared account they prove nothing about the author. Any other reply is still ignored as `not_top_level`.
+
+### Checks
+
+The intake first applies the usual signature, timestamp and scope checks, and requires the request ID to be registered, active and unexpired. The store then checks, in one transaction:
+
+| Check | Fails as |
+| --- | --- |
+| A request with this ID was saved | 200 `ignored` (`unknown_request`) |
+| The fields after the header follow the layout | 200 `held` (`result_malformed`) |
+| Same issue; parent is the request comment; header and `요청 ID` equal the request; `원댓글 ID` equals the request comment | 200 `held` (`result_mismatch`) |
+| `상태` is `완료` and the result text is not empty | 200 `held` (`result_incomplete`) |
+| Written after the request comment, by Linear's `createdAt` (arrival order is not used) | earlier: `result_order_invalid`; missing or equal times: `result_order_unknown` |
+
+A result that fails a check changes no state and is not counted as a candidate.
+
+### Confirmation and the sequence
+
+| Situation | Handling | Example sequence |
+| --- | --- | --- |
+| First valid result R1, request `sending`, `acknowledged` or `needs_check`, before expiry | Store R1 as the first result and raise the sequence by one, in one transaction | 41 → 42 |
+| R1 delivered again (any delivery ID) | `duplicate`; nothing changes | 42 |
+| A different valid result R2 after R1 was confirmed | Keep R1 and the sequence; record R2 and the time; `duplicate_result_held` | 42 |
+| Two different valid results before any was confirmed | Confirm neither; record both IDs; `duplicate_result_held` | 41 |
+| A valid result for a request still `pending` | Hold it (`result_before_send`) and remove the reservation so it is never sent | unchanged |
+| A valid result after the request closed (`expired`, `cancelled`, `held`) | `held` (`result_after_close`) | unchanged |
+
+Every valid result comment is kept in `result_candidates`, which is how a second result is noticed even when it arrives before the first is confirmed. The sequence lives in `result_signal` (one row, starts at 0, `CHECK (seq >= 0)`). The only statement that changes it is `UPDATE result_signal SET seq = seq + 1`, run in the same transaction that sets `first_result_id`; no code lowers it. This change does not publish the sequence anywhere.
+
+## Not covered here
+
+- A real sender for any bot, its address, credentials, or HTTP mapping; webhook registration; deployment.
+- Publishing the sequence to a reader.
+- Retention limits for `dispatch_attempts`, `result_candidates` and `mock_sends`.
+
+## Not yet confirmed
+
+- Whether Linear's `createdAt` on comment events has enough precision to order a fast reply after its parent. Equal times are held, which is safe but could hold a genuine result.
+- Real Durable Object alarm timing and retries on Cloudflare (tests use the local runtime and call the alarm directly).
+- Whether a request whose save committed after a 503 should still be sent (current behaviour) or held for a person.
+- The send timeout (10 s) and the 10-minute window are proposed test values, not confirmed limits of any bot.

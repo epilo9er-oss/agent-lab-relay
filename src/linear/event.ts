@@ -24,10 +24,10 @@
  * from the saved dispatch reservation and that step's own send permission,
  * never from the existence of an event.
  *
- * Only the registered request comment reaches this type today, so
- * `parentCommentId` is always null here; replies are ignored before it. The
- * field is kept so that reply handling (a later issue) does not have to
- * change the shape.
+ * Two kinds of comment reach this type: the registered request comment
+ * (top-level, `parentCommentId` null) and a reply whose first line is a
+ * review result header (`parentCommentId` set; see ./result.ts). Every
+ * other reply is ignored before it.
  */
 export interface RelayCommentEvent {
   source: "linear";
@@ -40,7 +40,7 @@ export interface RelayCommentEvent {
   kind: "comment.create";
   issueId: string;
   commentId: string;
-  /** Optional. null for a top-level comment (payload field missing or null). */
+  /** Optional. null for a request comment (payload field missing or null); the parent for a result reply. */
   parentCommentId: string | null;
   /** Comment text exactly as delivered (CRLF not yet normalised). */
   body: string;
