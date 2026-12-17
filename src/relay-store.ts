@@ -467,11 +467,10 @@ export class RelayStore extends DurableObject<Env> {
       this.alarmFailures++;
       if (this.alarmFailures <= MAX_ALARM_RETRIES) {
         const delay = ALARM_RETRY_BASE_MS * 2 ** (this.alarmFailures - 1);
-        try {
-          await this.ctx.storage.setAlarm(Date.now() + delay);
-        } catch {
-          // Storage is failing too; the platform's own alarm retry applies.
-        }
+        // If this setAlarm fails too, the error leaves alarm() uncaught.
+        // The platform retries an alarm only when alarm() throws, so this
+        // hands recovery to that retry instead of leaving no alarm at all.
+        await this.ctx.storage.setAlarm(Date.now() + delay);
       }
     }
   }
@@ -570,7 +569,15 @@ export class RelayStore extends DurableObject<Env> {
       // each live send at the end of its observation window or its expiry,
       // whichever is earlier, so if this instance dies mid-send that alarm
       // alone finds the cut-off send and marks it needs_check.
-      await this.scheduleNext(now);
+      try {
+        await this.scheduleNext(now);
+      } catch (err) {
+        // Without that alarm no send may start. Drop only the marks this
+        // run added: the rows stay `sending` with no live send, so the next
+        // sweep moves them to needs_check and nothing is sent, now or later.
+        for (const ref of refs) this.inFlight.delete(ref.attemptId);
+        throw err;
+      }
     }
     await Promise.all(refs.map((ref) => this.sendOnce(deps, ref)));
     report.sent = refs.map((r) => r.requestId);
