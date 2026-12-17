@@ -86,8 +86,13 @@ export interface IntakeDeps {
   now: () => number;
   storeTimeoutMs?: number;
   /**
-   * Called with the internal event of each delivery that reaches the save
-   * step. Test and inspection hook only; it must not send anything.
+   * Observation hook, for tests and inspection only. It is called with the
+   * internal event of each delivery that reaches the save step, before the
+   * claim result is known, so it also fires for deliveries that turn out to
+   * be duplicates, conflicting comments, or 503s. Creating an event is not
+   * sending it: the later send step acts on the saved dispatch reservation
+   * and its own send permission, never on this hook or the event alone.
+   * The hook must not send anything.
    */
   onEvent?: (event: RelayCommentEvent) => void;
 }
@@ -191,7 +196,8 @@ export async function handleLinearEvent(request: Request, deps: IntakeDeps): Pro
     if (!read.ok) return reply({ error: "body_too_large" }, 413);
     rawBody = read.bytes;
   } catch {
-    // The client stopped sending or the stream failed. Nothing was read as data.
+    // The client stopped sending or the stream failed partway. Nothing read
+    // is used as data, saved, or sent.
     return reply({ error: "unreadable_body" }, 400);
   }
   const signed = await verifyLinearSignature(

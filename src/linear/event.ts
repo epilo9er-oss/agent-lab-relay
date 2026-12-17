@@ -18,6 +18,12 @@
  * full table of sources and missing/null handling is in
  * docs/linear-intake.md ("Internal event format").
  *
+ * Creating an event is not sending it. The event is built before the
+ * claim result is known, so a duplicate or conflicting delivery also
+ * produces one. Whether anything is sent is decided later by the send step,
+ * from the saved dispatch reservation and that step's own send permission,
+ * never from the existence of an event.
+ *
  * Only the registered request comment reaches this type today, so
  * `parentCommentId` is always null here; replies are ignored before it. The
  * field is kept so that reply handling (a later issue) does not have to

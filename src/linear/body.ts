@@ -7,15 +7,25 @@
  * Reading stops, and the stream is cancelled, as soon as the running total
  * passes the limit, so an oversized body is never held in memory in full.
  *
+ * Memory, in two phases:
+ * - While reading, the kept chunks total at most the limit; the chunk that
+ *   crosses it is dropped before it is kept.
+ * - While merging, the kept chunks and the new contiguous buffer exist
+ *   together, so body data alone can reach about twice the body size
+ *   (about 128 KiB at the limit). Each chunk's own object, and the later
+ *   UTF-8 decode and JSON parse, cost extra on top of that.
+ * A stream that fails partway throws; the intake answers 400.
+ *
  * The returned bytes are exactly the bytes received, in order, with nothing
  * decoded or re-encoded, so the signature check runs on the original body.
  */
 
 /**
- * 64 KiB. See docs/linear-intake.md ("Body-size limit") for the reasoning:
- * a normal `Comment.create` delivery is a few KiB, a registered request
- * comment is under 1 KiB, and the limit keeps parsing well inside the
- * Workers Free plan CPU budget while leaving room for long review comments.
+ * 64 KiB. See docs/linear-intake.md ("Body-size limit") for the reasoning.
+ * A registered request comment is under 1 KiB. A normal `Comment.create`
+ * delivery is estimated, from Linear's documented example and not yet
+ * measured, at a few KiB. The CPU cost of reading and parsing a body near
+ * the limit on Workers has not been measured either.
  */
 export const MAX_WEBHOOK_BODY_BYTES = 64 * 1024;
 

@@ -89,6 +89,8 @@ interface SendOptions {
   contentLength?: string | null;
   stream?: boolean;
   chunkSize?: number;
+  /** Send this stream as the body instead of `bytes`. */
+  bodyStream?: ReadableStream<Uint8Array>;
   signature?: string;
 }
 
@@ -102,7 +104,8 @@ async function send(bytes: Uint8Array<ArrayBuffer>, opts: SendOptions = {}) {
   });
   if (typeof opts.contentLength === "string") headers.set("content-length", opts.contentLength);
   const streamed = opts.stream ? streamOf(bytes, opts.chunkSize) : null;
-  const request = new Request(PATH, { method: "POST", headers, body: streamed ? streamed.stream : bytes });
+  const body = opts.bodyStream ?? (streamed ? streamed.stream : bytes);
+  const request = new Request(PATH, { method: "POST", headers, body });
   // The header the intake sees is the one the test meant to send.
   if (opts.contentLength === null) expect(request.headers.get("content-length")).toBeNull();
   if (typeof opts.contentLength === "string") expect(request.headers.get("content-length")).toBe(opts.contentLength);
@@ -126,7 +129,7 @@ describe("body-size limit: boundary", () => {
     ["limit - 1", LIMIT - 1, 200],
     ["exactly the limit", LIMIT, 200],
     ["limit + 1", LIMIT + 1, 413],
-  ])("%s with a correct Content-Length -> %i", async (_label, size, status) => {
+  ])("%s (%i bytes) with a correct Content-Length -> status %i", async (_label, size, status) => {
     const res = await send(paddedBody(size), { contentLength: String(size) });
     expect(res.status).toBe(status);
     if (status === 200) {
@@ -143,7 +146,7 @@ describe("body-size limit: boundary", () => {
     ["limit - 1", LIMIT - 1, 200],
     ["exactly the limit", LIMIT, 200],
     ["limit + 1", LIMIT + 1, 413],
-  ])("%s streamed without Content-Length -> %i", async (_label, size, status) => {
+  ])("%s (%i bytes) streamed without Content-Length -> status %i", async (_label, size, status) => {
     const res = await send(paddedBody(size), { stream: true, contentLength: null });
     expect(res.status).toBe(status);
     expect(res.calls.claim).toBe(status === 200 ? 1 : 0);
@@ -165,7 +168,7 @@ describe("body-size limit: Content-Length cannot be trusted", () => {
     },
   );
 
-  it.each(["abc", "-1", "1e3", ""])(
+  it.each(["abc", "-1", "1e3", "12.5", "0x10", ""])(
     "ignores a malformed Content-Length %j: over the limit is still 413",
     async (value) => {
       const res = await send(paddedBody(LIMIT + 1), { stream: true, contentLength: value });
@@ -207,6 +210,25 @@ describe("body-size limit: memory", () => {
   it("returns an empty body for a request without one", async () => {
     const result = await readBodyWithLimit(new Request(PATH, { method: "POST" }));
     expect(result.ok && result.bytes.byteLength).toBe(0);
+  });
+});
+
+describe("body-size limit: stream read failure", () => {
+  it("answers 400 unreadable_body when the stream errors partway, with no save, event, or send", async () => {
+    const bytes = paddedBody(2_000);
+    let pulls = 0;
+    const failing = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        // First chunk arrives, then the connection fails before the rest.
+        if (pulls++ === 0) controller.enqueue(bytes.slice(0, 1_000));
+        else controller.error(new Error("simulated connection reset"));
+      },
+    });
+    // The signature is valid for the full body, so only the read failure can refuse it.
+    const res = await send(bytes, { bodyStream: failing, contentLength: null });
+    expect(res).toMatchObject({ status: 400, body: { error: "unreadable_body" }, calls: NOTHING_DONE });
+    expect(res.events).toEqual([]);
+    // Sends: the network guard in test/setup.ts fails the test on any outbound attempt.
   });
 });
 
@@ -303,10 +325,10 @@ describe("internal event format", () => {
   });
 
   it.each([
-    ["webhookTimestamp missing", { webhookTimestamp: undefined }, 400],
-    ["webhookTimestamp null", { webhookTimestamp: null }, 400],
-    ["webhookTimestamp a string", { webhookTimestamp: String(T0) }, 400],
-  ])("no event when %s (%i)", async (_label, extra, status) => {
+    { label: "webhookTimestamp missing", extra: { webhookTimestamp: undefined }, status: 400 },
+    { label: "webhookTimestamp null", extra: { webhookTimestamp: null }, status: 400 },
+    { label: "webhookTimestamp a string", extra: { webhookTimestamp: String(T0) }, status: 400 },
+  ])("no event when $label -> status $status", async ({ extra, status }) => {
     const res = await send(enc.encode(JSON.stringify(commentEvent(extra))));
     expect(res.status).toBe(status);
     expect(res.events).toEqual([]);
