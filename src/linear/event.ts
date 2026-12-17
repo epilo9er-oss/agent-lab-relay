@@ -46,7 +46,15 @@ export interface RelayCommentEvent {
   body: string;
   /** When Linear sent the delivery, in ms since the epoch. */
   webhookTimestamp: number;
-  /** When the action happened in Linear, if the payload says so. Informational only. */
+  /**
+   * When the action happened in Linear, from the payload's top-level
+   * `createdAt`, if present. Used to check written order: it is saved with
+   * the request comment, and a result counts only if its own value is later.
+   * A missing value on either side, or equal values, hold the result
+   * (`result_order_unknown`); an earlier value is `result_order_invalid`.
+   * Whether this equals the comment's own `data.createdAt`, and its
+   * precision, are to be measured with real payloads (AGE-31).
+   */
   eventCreatedAt: string | null;
   /** When the relay accepted the delivery, by its own clock. */
   receivedAt: string;

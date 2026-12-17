@@ -189,24 +189,28 @@ describe("send right: one send per request", () => {
   });
 
   it("recovers a missing reservation while pending, then sends once", async () => {
+    // Since fix 3 the send step restores it on its own; the redelivery that
+    // follows is then a plain duplicate.
     const store = freshStore("recover");
     await acceptRequest(store);
     await runInDurableObject(store, (_i: RelayStore, state) => {
       state.storage.sql.exec(`DELETE FROM dispatch_reservations`);
     });
-    expect((await dispatch(store, T0)).sent).toEqual([]);
+    expect((await dispatch(store, T0)).sent).toEqual([REQUEST.requestId]);
     const again = await deliver(commentEvent(T0 + 1_000), store);
-    expect(again.body).toEqual({ outcome: "accepted", reason: "reservation_restored" });
+    expect(again.body).toEqual({ outcome: "duplicate" });
     await dispatch(store, T0 + 1_000);
     await dispatch(store, T0 + 2_000);
     expect((await store.dispatchSnapshot()).mockSends).toHaveLength(1);
   });
 
-  it("does not send before the reservation is due", async () => {
+  it("does not send before the reservation is due, and keeps that reservation as it is", async () => {
     const store = freshStore("not-due");
     await acceptRequest(store);
+    const before = (await store.intakeSnapshot()).reservations;
     expect((await dispatch(store, T0 - 1)).sent).toEqual([]);
     expect((await only(store)).request.status).toBe("pending");
+    expect((await store.intakeSnapshot()).reservations).toEqual(before);
   });
 });
 
@@ -586,7 +590,14 @@ describe("result sequence (AGE-30 scenario)", () => {
     expect((await dispatch(store, T0 + 80_000)).sent).toEqual([]);
     const snap = await only(store);
     expect(snap.seq).toBe(41);
-    expect(snap.request).toMatchObject({ status: "duplicate_result_held", firstResultId: null, conflictResultId: R2 });
+    // Since fix 4 the request keeps its own hold reason; the conflict is
+    // recorded next to it.
+    expect(snap.request).toMatchObject({
+      status: "held",
+      checkReason: "result_before_send",
+      firstResultId: null,
+      conflictResultId: R2,
+    });
     expect(snap.results.map((r) => r.resultCommentId)).toEqual([R1, R2]);
     expect(snap.mockSends).toEqual([]);
   });
@@ -621,5 +632,281 @@ describe("alarm path and network", () => {
     expect(await runInDurableObject(store, (_i: RelayStore, state) => state.storage.getAlarm())).toBeNull();
     await runInDurableObject(store, (inst: RelayStore) => inst.alarm());
     expect((await store.dispatchSnapshot()).mockSends).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review fixes (v2)
+// ---------------------------------------------------------------------------
+
+type Internals = { env: Env; inFlight: Set<string> };
+const internals = (inst: RelayStore) => inst as unknown as Internals;
+
+/** Turns sending on for one Durable Object instance (tests default to off). */
+async function enableSending(store: Stub) {
+  await runInDurableObject(store, (inst: RelayStore) => {
+    internals(inst).env = { ...env, RELAY_DISPATCH: "mock" } as Env;
+  });
+}
+
+const getAlarm = (store: Stub) =>
+  runInDurableObject(store, (_i: RelayStore, state) => state.storage.getAlarm());
+
+/** A sender whose single call waits until `release` is called. */
+function blockingSender() {
+  let release!: (o: SendOutcome) => void;
+  let started!: () => void;
+  const startedP = new Promise<void>((r) => (started = r));
+  let calls = 0;
+  const sender: DispatchSender = {
+    send: () => {
+      calls++;
+      started();
+      return new Promise<SendOutcome>((r) => (release = r));
+    },
+  };
+  return { sender, started: startedP, release: (o: SendOutcome) => release(o), calls: () => calls };
+}
+
+describe("fix 1: recovery alarm while sending (alarm scheduling)", () => {
+  // Real-clock times one hour ahead, so no alarm comes due on its own while
+  // a test runs. Senders are created inside the Durable Object, since a
+  // promise from the test context cannot be awaited there.
+  it("arms an alarm at send start + 10 min before the send runs; other events do not drop or postpone it", async () => {
+    const store = freshStore("arm");
+    await enableSending(store);
+    const at = Date.now() + 3_600_000;
+    await acceptRequest(store, at);
+    expect(await getAlarm(store)).toBe(at); // the reservation's due time
+
+    const calls = await runInDurableObject(store, async (inst: RelayStore, state) => {
+      const direct: IntakeStore = {
+        claim: (c) => inst.claim(c),
+        recordReceipt: (r) => inst.recordReceipt(r),
+        submitResult: (r) => inst.submitResult(r),
+      };
+      const block = blockingSender();
+      const done = inst.dispatchDue({ sender: block.sender, lookup: registered, now: () => at });
+      await block.started;
+      const deadline = at + OBSERVATION_WINDOW_MS;
+      expect(await state.storage.getAlarm()).toBe(deadline);
+
+      // A redelivered request comment and an unrelated result both re-arm
+      // the alarm while the send is open; the recovery time must survive.
+      expect((await deliver(commentEvent(at + 1_000), direct)).body).toEqual({ outcome: "duplicate" });
+      expect(await state.storage.getAlarm()).toBe(deadline);
+      const partial = resultEvent(R1, at + 2_000, { body: resultBody({ status: "진행 중" }) });
+      expect((await deliver(partial, direct)).body).toEqual({ outcome: "held", reason: "result_incomplete" });
+      expect(await state.storage.getAlarm()).toBe(deadline);
+
+      block.release({ kind: "acknowledged" });
+      await done;
+      expect(await state.storage.getAlarm()).toBe(deadline);
+      return block.calls();
+    });
+    expect(calls).toBe(1);
+    expect((await only(store)).request.status).toBe("acknowledged");
+  });
+
+  it("arms the alarm at expiry when that comes before the end of the window", async () => {
+    const store = freshStore("arm-expiry");
+    await acceptRequest(store);
+    const expiry = T0 + 60_000;
+    const soon = (id: string): RegisteredRequest | undefined => {
+      const r = registered(id);
+      return r && { ...r, expiresAt: new Date(expiry).toISOString() };
+    };
+    const armed = await runInDurableObject(store, async (inst: RelayStore, state) => {
+      const block = blockingSender();
+      const done = inst.dispatchDue({ sender: block.sender, lookup: soon, now: () => T0 });
+      await block.started;
+      const alarm = await state.storage.getAlarm();
+      block.release({ kind: "acknowledged" });
+      await done;
+      return alarm;
+    });
+    expect(armed).toBe(expiry);
+  });
+
+  it("a send cut off mid-call is recovered by the scheduled alarm alone: needs_check, 0 extra sends", async () => {
+    const store = freshStore("cutoff");
+    await enableSending(store);
+    const at = Date.now() + 3_600_000;
+    await acceptRequest(store, at);
+    let block!: ReturnType<typeof blockingSender>;
+    const armed = await runInDurableObject(store, async (inst: RelayStore, state) => {
+      block = blockingSender();
+      void inst.dispatchDue({ sender: block.sender, lookup: registered, now: () => at }).catch(() => {});
+      await block.started;
+      const alarm = await state.storage.getAlarm();
+      // The instance "dies": its memory of the live send is gone.
+      internals(inst).inFlight.clear();
+      return alarm;
+    });
+    expect(armed).toBe(at + OBSERVATION_WINDOW_MS);
+
+    // No comment, redelivery or result arrives; only the armed alarm runs.
+    expect(await runDurableObjectAlarm(store)).toBe(true);
+    const snap = await only(store);
+    expect(snap.request).toMatchObject({ status: "needs_check", checkReason: "send_interrupted" });
+    expect(block.calls()).toBe(1);
+    expect(snap.mockSends).toEqual([]);
+    // What is left to wait for is the expiry, not an immediate re-run.
+    expect(await getAlarm(store)).toBe(Date.parse(REQUEST.expiresAt));
+
+    // The old call answering now changes nothing.
+    await runInDurableObject(store, async () => {
+      block.release({ kind: "acknowledged" });
+      await sleep(5);
+    });
+    expect((await only(store)).request.status).toBe("needs_check");
+  });
+
+  it("an alarm run that throws re-arms itself later, gives up after a few tries, and never resends", async () => {
+    const store = freshStore("alarm-throws");
+    await enableSending(store);
+    // Make every send-step run fail inside transaction A.
+    await runInDurableObject(store, (_i: RelayStore, state) => {
+      state.storage.sql.exec(`ALTER TABLE dispatch_attempts RENAME TO dispatch_attempts_off`);
+    });
+    const now = Date.now();
+    expect((await deliver(commentEvent(now), store, { now })).body).toEqual({ outcome: "accepted" });
+
+    await runDurableObjectAlarm(store);
+    const retryAt = await getAlarm(store);
+    expect(retryAt).not.toBeNull();
+    expect(retryAt!).toBeGreaterThan(Date.now() + 50_000);
+    expect((await store.intakeSnapshot()).requests[0]!.status).toBe("pending");
+
+    // Keep failing: the retries stop on their own.
+    let runs = 0;
+    while ((await runDurableObjectAlarm(store)) && runs < 20) runs++;
+    expect(runs).toBeLessThanOrEqual(5);
+    expect(await getAlarm(store)).toBeNull();
+
+    // Storage works again; the next event re-arms and the request is sent once.
+    await runInDurableObject(store, (_i: RelayStore, state) => {
+      state.storage.sql.exec(`ALTER TABLE dispatch_attempts_off RENAME TO dispatch_attempts`);
+    });
+    expect((await store.dispatchSnapshot()).mockSends).toEqual([]);
+    const later = Date.now();
+    expect((await deliver(commentEvent(later), store, { now: later })).body).toEqual({ outcome: "duplicate" });
+    expect(await runDurableObjectAlarm(store)).toBe(true);
+    await runDurableObjectAlarm(store);
+    expect((await store.dispatchSnapshot()).mockSends).toHaveLength(1);
+  });
+});
+
+describe("fix 3: missing reservation restored by the send step (direct calls)", () => {
+  async function orphan(label: string) {
+    const store = freshStore(label);
+    await acceptRequest(store);
+    await runInDurableObject(store, (_i: RelayStore, state) => {
+      state.storage.sql.exec(`DELETE FROM dispatch_reservations`);
+    });
+    return store;
+  }
+
+  it("valid pending request: restored without a redelivery, sent exactly once", async () => {
+    const store = await orphan("orphan-ok");
+    const report = await dispatch(store, T0);
+    expect(report.changed).toEqual([
+      { requestId: REQUEST.requestId, status: "pending", reason: "reservation_restored" },
+    ]);
+    expect(report.sent).toEqual([REQUEST.requestId]);
+    await dispatch(store, T0 + 1_000);
+    expect((await store.dispatchSnapshot()).mockSends).toHaveLength(1);
+  });
+
+  it("expired request: not restored, 0 sends", async () => {
+    const store = await orphan("orphan-expired");
+    const soon = (id: string): RegisteredRequest | undefined => {
+      const r = registered(id);
+      return r && { ...r, expiresAt: new Date(T0).toISOString() };
+    };
+    await dispatch(store, T0, { lookup: soon });
+    const snap = await only(store);
+    expect(snap.request).toMatchObject({ status: "expired", checkReason: "request_expired" });
+    expect(snap.mockSends).toEqual([]);
+    expect((await store.intakeSnapshot()).reservations).toEqual([]);
+  });
+
+  it("inactive request: not restored, 0 sends", async () => {
+    const store = await orphan("orphan-inactive");
+    const off = (id: string): RegisteredRequest | undefined => {
+      const r = registered(id);
+      return r && { ...r, active: false };
+    };
+    await dispatch(store, T0, { lookup: off });
+    const snap = await only(store);
+    expect(snap.request).toMatchObject({ status: "cancelled", checkReason: "request_inactive" });
+    expect(snap.mockSends).toEqual([]);
+  });
+
+  it("request with a recorded send attempt: not restored, needs_check, 0 more sends", async () => {
+    const store = await orphan("orphan-attempted");
+    await runInDurableObject(store, (_i: RelayStore, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO dispatch_attempts (attempt_id, request_id, started_at) VALUES ('attempt-old', ?, ?)`,
+        REQUEST.requestId,
+        new Date(T0 - 1_000).toISOString(),
+      );
+    });
+    let calls = 0;
+    await dispatch(store, T0, { sender: () => ({ send: async () => (calls++, { kind: "acknowledged" }) }) });
+    expect(calls).toBe(0);
+    expect((await only(store)).request).toMatchObject({
+      status: "needs_check",
+      checkReason: "reservation_missing_after_attempt",
+    });
+    expect((await store.intakeSnapshot()).reservations).toEqual([]);
+  });
+
+  it("a request already sent never gets a reservation back", async () => {
+    const store = freshStore("orphan-sent");
+    await acceptRequest(store);
+    await dispatch(store, T0);
+    for (const t of [T0 + 1_000, T0 + OBSERVATION_WINDOW_MS, T0 + OBSERVATION_WINDOW_MS + 1]) await dispatch(store, t);
+    expect((await store.intakeSnapshot()).reservations).toEqual([]);
+    expect((await store.dispatchSnapshot()).mockSends).toHaveLength(1);
+  });
+});
+
+describe("fix 4: a late different result keeps the earlier end reason", () => {
+  const off = (id: string): RegisteredRequest | undefined => {
+    const r = registered(id);
+    return r && { ...r, active: false };
+  };
+  const soon = (id: string): RegisteredRequest | undefined => {
+    const r = registered(id);
+    return r && { ...r, expiresAt: new Date(T0 + 1_000).toISOString() };
+  };
+  const cases: { label: string; close: (store: Stub) => Promise<unknown>; status: string; reason: string }[] = [
+    { label: "expired", close: (s) => dispatch(s, T0 + 1_000, { lookup: soon }), status: "expired", reason: "request_expired" },
+    { label: "cancelled", close: (s) => dispatch(s, T0, { lookup: off }), status: "cancelled", reason: "request_inactive" },
+    {
+      label: "held (refused)",
+      close: (s) => dispatch(s, T0, { sender: () => ({ send: async () => ({ kind: "refused", reason: "rate_limited" }) }) }),
+      status: "held",
+      reason: "refused:rate_limited",
+    },
+  ];
+
+  it.each(cases)("$label: R1 then a different R2 -> state and reason kept, both IDs recorded, seq 41", async ({ close, status, reason }) => {
+    const store = freshStore("keep-reason");
+    await acceptRequest(store);
+    await setSeq(store, 41);
+    await close(store);
+    expect((await only(store)).request).toMatchObject({ status, checkReason: reason });
+
+    expect((await deliver(resultEvent(R1, T0 + 120_000), store)).body).toEqual({ outcome: "held", reason: "result_after_close" });
+    expect((await deliver(resultEvent(R1, T0 + 120_000), store)).body).toEqual({ outcome: "duplicate" });
+    expect((await deliver(resultEvent(R2, T0 + 180_000), store)).body).toEqual({ outcome: "held", reason: "duplicate_result" });
+
+    const snap = await only(store);
+    expect(snap.request).toMatchObject({ status, checkReason: reason, firstResultId: null, conflictResultId: R2 });
+    expect(snap.request.conflictAt).not.toBeNull();
+    expect(snap.results.map((r) => r.resultCommentId)).toEqual([R1, R2]);
+    expect(snap.seq).toBe(41);
   });
 });

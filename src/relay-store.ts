@@ -451,9 +451,29 @@ export class RelayStore extends DurableObject<Env> {
     };
   }
 
+  /** Consecutive alarm runs that threw, in this instance. */
+  private alarmFailures = 0;
+
   async alarm(): Promise<void> {
     if (!this.dispatchEnabled()) return;
-    await this.dispatchDue(this.defaultDeps());
+    try {
+      await this.dispatchDue(this.defaultDeps());
+      this.alarmFailures = 0;
+    } catch {
+      // Nothing is resent by a retry: a retry only sweeps and sends
+      // requests that are still pending with a reservation. Re-arm with a
+      // growing delay and stop after a few attempts instead of looping; the
+      // next intake event or result re-arms the alarm as usual.
+      this.alarmFailures++;
+      if (this.alarmFailures <= MAX_ALARM_RETRIES) {
+        const delay = ALARM_RETRY_BASE_MS * 2 ** (this.alarmFailures - 1);
+        try {
+          await this.ctx.storage.setAlarm(Date.now() + delay);
+        } catch {
+          // Storage is failing too; the platform's own alarm retry applies.
+        }
+      }
+    }
   }
 
   /**
@@ -468,7 +488,7 @@ export class RelayStore extends DurableObject<Env> {
     // Transaction A: sweep stale states, re-check each due request, and
     // claim the send right. It commits before any send starts.
     const refs = this.ctx.storage.transactionSync(() => {
-      this.sweep(now, nowIso, report);
+      this.sweep(now, nowIso, deps.lookup, report);
       if (!deps.sender) return [];
       const due = this.sql
         .exec<{
@@ -500,16 +520,21 @@ export class RelayStore extends DurableObject<Env> {
           continue;
         }
         const attemptId = crypto.randomUUID();
+        const expiresAt = new Date(expiry).toISOString();
         // The send right: only the run whose update changes this row sends.
+        // The effective expiry is saved with it, so the recovery alarm and
+        // later sweeps use the same time as this re-check.
         const won = this.sql
           .exec(
             `UPDATE intake_requests
-             SET status = 'sending', send_attempt_id = ?, send_started_at = ?, state_changed_at = ?
+             SET status = 'sending', send_attempt_id = ?, send_started_at = ?, state_changed_at = ?,
+                 expires_at = ?
              WHERE request_id = ? AND status = 'pending'
              RETURNING request_id`,
             attemptId,
             nowIso,
             nowIso,
+            expiresAt,
             row.request_id,
           )
           .toArray();
@@ -529,7 +554,7 @@ export class RelayStore extends DurableObject<Env> {
           issueId: row.issue_id,
           commentId: row.comment_id,
           threadRootId: row.root_id,
-          expiresAt: reg.expiresAt,
+          expiresAt,
           target: reg.target,
           attemptId,
         });
@@ -540,6 +565,13 @@ export class RelayStore extends DurableObject<Env> {
     // Marked before the first await, so a concurrent sweep in this instance
     // can tell a live send from one cut off by a restart.
     for (const ref of refs) this.inFlight.add(ref.attemptId);
+    if (refs.length > 0) {
+      // Recovery alarm, armed before any send starts. scheduleNext counts
+      // each live send at the end of its observation window or its expiry,
+      // whichever is earlier, so if this instance dies mid-send that alarm
+      // alone finds the cut-off send and marks it needs_check.
+      await this.scheduleNext(now);
+    }
     await Promise.all(refs.map((ref) => this.sendOnce(deps, ref)));
     report.sent = refs.map((r) => r.requestId);
 
@@ -619,7 +651,13 @@ export class RelayStore extends DurableObject<Env> {
   }
 
   /** Moves stale states on. Runs inside transaction A. */
-  private sweep(now: number, nowIso: string, report: DispatchReport): void {
+  private sweep(
+    now: number,
+    nowIso: string,
+    lookup: DispatchDeps["lookup"],
+    report: DispatchReport,
+  ): void {
+    this.restoreMissingReservations(now, nowIso, lookup, report);
     const rows = this.sql
       .exec<{
         request_id: string;
@@ -651,6 +689,53 @@ export class RelayStore extends DurableObject<Env> {
       if (row.status !== "sending" && now >= parseOr(row.expires_at, Infinity)) {
         this.moveFrom(row.request_id, ["pending", "acknowledged", "needs_check"], "expired", "request_expired", nowIso, report);
       }
+    }
+  }
+
+  /**
+   * A pending request that lost its reservation gets it back here, without
+   * waiting for Linear to redeliver the comment, but only if it is still
+   * registered, active and unexpired and no send was ever attempted for it.
+   * Otherwise it is closed (cancelled or expired) or, if a send attempt
+   * exists, moved to needs_check: it is never sent again.
+   */
+  private restoreMissingReservations(
+    now: number,
+    nowIso: string,
+    lookup: DispatchDeps["lookup"],
+    report: DispatchReport,
+  ): void {
+    const orphans = this.sql
+      .exec<{ request_id: string; expires_at: string | null; send_attempt_id: string | null; attempts: number }>(
+        `SELECT q.request_id, q.expires_at, q.send_attempt_id,
+                (SELECT COUNT(*) FROM dispatch_attempts a WHERE a.request_id = q.request_id) AS attempts
+         FROM intake_requests q
+         WHERE q.status = 'pending'
+           AND NOT EXISTS (SELECT 1 FROM dispatch_reservations r WHERE r.request_id = q.request_id)`,
+      )
+      .toArray();
+    for (const row of orphans) {
+      if (row.attempts > 0 || row.send_attempt_id !== null) {
+        this.moveFrom(row.request_id, ["pending"], "needs_check", "reservation_missing_after_attempt", nowIso, report);
+        continue;
+      }
+      const reg = lookup(row.request_id);
+      if (!reg || !reg.active) {
+        this.moveFrom(row.request_id, ["pending"], "cancelled", "request_inactive", nowIso, report);
+        continue;
+      }
+      if (!(now < Math.min(Date.parse(reg.expiresAt), parseOr(row.expires_at, Infinity)))) {
+        this.moveFrom(row.request_id, ["pending"], "expired", "request_expired", nowIso, report);
+        continue;
+      }
+      this.sql.exec(
+        `INSERT INTO dispatch_reservations (request_id, due_at, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(request_id) DO NOTHING`,
+        row.request_id,
+        nowIso,
+        nowIso,
+      );
+      report.changed.push({ requestId: row.request_id, status: "pending", reason: "reservation_restored" });
     }
   }
 
@@ -703,11 +788,25 @@ export class RelayStore extends DurableObject<Env> {
       .toArray();
     for (const row of rows) {
       if (row.status === "sending") {
-        // A live send reschedules when it finishes; a dead one is due now.
-        if (!this.inFlight.has(row.send_attempt_id ?? "")) times.push(now);
+        if (!this.inFlight.has(row.send_attempt_id ?? "")) {
+          // A cut-off send: due now, so the sweep marks it needs_check.
+          times.push(now);
+        } else {
+          // A live send keeps its recovery time (end of window or expiry),
+          // so another event re-arming the alarm cannot drop or postpone it.
+          // Never earlier than one send timeout from now, so a send that is
+          // still running cannot make the alarm fire in a tight loop.
+          const deadline = Math.min(
+            parseOr(row.send_started_at, now) + OBSERVATION_WINDOW_MS,
+            parseOr(row.expires_at, Infinity),
+          );
+          times.push(Math.max(deadline, now + DEFAULT_SEND_TIMEOUT_MS));
+        }
         continue;
       }
-      if (row.status === "pending" && row.due_at) times.push(parseOr(row.due_at, now));
+      // A pending request without a reservation is due now: the sweep
+      // restores the reservation or closes the request.
+      if (row.status === "pending") times.push(row.due_at ? parseOr(row.due_at, now) : now);
       if (row.status === "acknowledged") times.push(parseOr(row.send_started_at, now) + OBSERVATION_WINDOW_MS);
       const expiry = parseOr(row.expires_at, NaN);
       if (!Number.isNaN(expiry)) times.push(expiry);
@@ -812,13 +911,18 @@ export class RelayStore extends DurableObject<Env> {
     if (q.first_result_id !== null || others > 0) {
       // Two different valid results. Keep both IDs (the first stays as
       // first_result_id if one was confirmed), hold, never lower the sequence.
+      // A request already closed or held (expired, cancelled, held) keeps
+      // its state and reason; only the conflict evidence is added.
       this.sql.exec(
         `UPDATE intake_requests
-         SET status = 'duplicate_result_held',
-             conflict_result_id = COALESCE(conflict_result_id, ?),
+         SET conflict_result_id = COALESCE(conflict_result_id, ?),
              conflict_at = COALESCE(conflict_at, ?),
-             check_reason = 'duplicate_result',
-             state_changed_at = ?
+             check_reason = CASE WHEN status IN ('expired', 'cancelled', 'held') THEN check_reason
+                                 ELSE 'duplicate_result' END,
+             state_changed_at = CASE WHEN status IN ('expired', 'cancelled', 'held', 'duplicate_result_held')
+                                     THEN state_changed_at ELSE ? END,
+             status = CASE WHEN status IN ('expired', 'cancelled', 'held') THEN status
+                           ELSE 'duplicate_result_held' END
          WHERE request_id = ?`,
         sub.resultCommentId,
         sub.receivedAt,
@@ -954,6 +1058,10 @@ export class RelayStore extends DurableObject<Env> {
     return row.n;
   }
 }
+
+/** alarm() re-arms itself at most this many times in a row after throwing. */
+const MAX_ALARM_RETRIES = 5;
+const ALARM_RETRY_BASE_MS = 60_000;
 
 class SendTimeoutError extends Error {}
 

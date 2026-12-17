@@ -31,7 +31,7 @@ This note covers how the relay sends a saved review request at most once, what h
 
 The alarm handler runs `dispatchDue`. In one synchronous transaction (transaction A) it:
 
-1. Sweeps stale states: a `sending` row whose attempt is not running in this instance becomes `needs_check` (`send_interrupted`); an `acknowledged` row 10 minutes after sending becomes `needs_check` (`no_result_in_window`); a `pending`, `acknowledged` or `needs_check` row past its expiry becomes `expired`.
+1. Sweeps stale states: a `pending` row without a reservation gets it back if it is still registered, active and unexpired and no send attempt exists for it; otherwise it is closed (`cancelled`, `expired`) or, if an attempt exists, moved to `needs_check` (`reservation_missing_after_attempt`). A `sending` row whose attempt is not running in this instance becomes `needs_check` (`send_interrupted`); an `acknowledged` row 10 minutes after sending becomes `needs_check` (`no_result_in_window`); a `pending`, `acknowledged` or `needs_check` row past its expiry becomes `expired`.
 2. Reads due reservations of `pending` requests.
 3. Re-checks each one right before sending: still registered, still active, and not expired (the earlier of the registered and the stored expiry). Otherwise it becomes `cancelled` or `expired` and its reservation is removed.
 4. Claims the send right with a conditional update and uses up the reservation:
@@ -67,7 +67,21 @@ Why this sends at most once:
 
 ### Alarm scheduling
 
-A Durable Object has one alarm. After each intake save, send pass, and result, the store sets the alarm to the earliest of: a pending reservation's due time, the end of a sent request's 10-minute window, a cut-off send (now), and the expiry of any open request; or clears it when nothing is open. There is no fixed polling interval. A redelivered request comment also re-arms the alarm, so a lost alarm is repaired the same way as a lost reservation.
+A Durable Object has one alarm. After each intake save, send pass, and result, the store sets the alarm to the earliest of:
+
+- a pending reservation's due time, or now for a pending request whose reservation is missing;
+- for a send that is still running, the end of its 10-minute window or its expiry, whichever is earlier (but not sooner than one send timeout from now);
+- for a send that was cut off, now;
+- the end of an acknowledged request's 10-minute window;
+- the expiry of any open request.
+
+It clears the alarm when nothing is open. There is no fixed polling interval.
+
+**Recovery alarm while sending.** After transaction A claims a send right and before the send call starts, the alarm is set by the same rule. A running send therefore always has an alarm at the end of its window or at its expiry. Because every later re-arm (from another delivery, a result, or the end of the send) counts running sends too, none of them can drop or postpone that time. If the instance dies mid-send, that alarm alone finds the `sending` row with no live send and marks it `needs_check`; no new Linear event is needed, and nothing is resent.
+
+**When the alarm handler throws.** `alarm()` catches the error and re-arms itself 1, 2, 4, 8 and 16 minutes later, then stops. A retry only repeats the sweep and sends requests that are still `pending` with a reservation, so it never resends. After the retries stop, the next intake delivery or result re-arms the alarm. The retry count is kept in memory, so a restart starts it again.
+
+The expiry checked right before sending (the earlier of the registered and the stored one) is saved with the send right, so the recovery alarm and later sweeps use the same time.
 
 Sending is on only when `RELAY_MODE` is `local-mock` and `RELAY_DISPATCH` is `mock` (set in `wrangler.jsonc`). Tests run with `RELAY_DISPATCH=off` so real-time alarms never fire on their own, and drive `dispatchDue` with injected clocks and senders.
 
@@ -77,7 +91,9 @@ Sending is on only when `RELAY_MODE` is `local-mock` and `RELAY_DISPATCH` is `mo
 | --- | --- |
 | The same request comment again, under any delivery ID, before or after sending | `duplicate`; still one send |
 | Several alarm runs at once | One run sends; the others see the live send and do nothing |
-| A reservation lost while `pending` | Restored by the next redelivery; then one send |
+| A reservation lost while `pending` | Restored by the next alarm run (or a redelivery) if still registered, active, unexpired and never attempted; then one send. Otherwise closed or `needs_check`, no send |
+| The reservation and the alarm both lost | Nothing runs until the next event for this Durable Object (any delivery or result) re-arms the alarm; then as above. If no event comes, the request waits; with an expiry set, nothing is sent after it |
+| The alarm handler throws | Re-armed with growing delays, at most 5 times; no resend |
 | Request deactivated or expired before its alarm | `cancelled` or `expired`; no send |
 | The send call throws | `needs_check` (`send_failed`); no resend |
 | No answer before the timeout | `needs_check` (`send_timeout`); a later answer is ignored |
@@ -131,11 +147,12 @@ A result that fails a check changes no state and is not counted as a candidate.
 | First valid result R1, request `sending`, `acknowledged` or `needs_check`, before expiry | Store R1 as the first result and raise the sequence by one, in one transaction | 41 → 42 |
 | R1 delivered again (any delivery ID) | `duplicate`; nothing changes | 42 |
 | A different valid result R2 after R1 was confirmed | Keep R1 and the sequence; record R2 and the time; `duplicate_result_held` | 42 |
-| Two different valid results before any was confirmed | Confirm neither; record both IDs; `duplicate_result_held` | 41 |
+| Two different valid results before any was confirmed | Confirm neither; record both IDs; `duplicate_result_held`, or the earlier state if the request was already closed or held (below) | 41 |
+| A different valid result on an `expired`, `cancelled` or `held` request | Keep that state and its `check_reason`; record the second ID and the time in `conflict_result_id` / `conflict_at`; answer `held` (`duplicate_result`) | unchanged |
 | A valid result for a request still `pending` | Hold it (`result_before_send`) and remove the reservation so it is never sent | unchanged |
 | A valid result after the request closed (`expired`, `cancelled`, `held`) | `held` (`result_after_close`) | unchanged |
 
-Every valid result comment is kept in `result_candidates`, which is how a second result is noticed even when it arrives before the first is confirmed. The sequence lives in `result_signal` (one row, starts at 0, `CHECK (seq >= 0)`). The only statement that changes it is `UPDATE result_signal SET seq = seq + 1`, run in the same transaction that sets `first_result_id`; no code lowers it. This change does not publish the sequence anywhere.
+The same result comment again is always `duplicate` and changes nothing; a different one is always `held` (`duplicate_result`). Every valid result comment is kept in `result_candidates`, which is how a second result is noticed even when it arrives before the first is confirmed. The sequence lives in `result_signal` (one row, starts at 0, `CHECK (seq >= 0)`). The only statement that changes it is `UPDATE result_signal SET seq = seq + 1`, run in the same transaction that sets `first_result_id`; no code lowers it. This change does not publish the sequence anywhere.
 
 ## Not covered here
 
@@ -146,6 +163,7 @@ Every valid result comment is kept in `result_candidates`, which is how a second
 ## Not yet confirmed
 
 - Whether Linear's `createdAt` on comment events has enough precision to order a fast reply after its parent. Equal times are held, which is safe but could hold a genuine result.
-- Real Durable Object alarm timing and retries on Cloudflare (tests use the local runtime and call the alarm directly).
+- Real Durable Object alarm timing and retries on Cloudflare. Tests use the local runtime, run scheduled alarms with `runDurableObjectAlarm`, and simulate a restart by clearing the instance's in-memory record of live sends; a real eviction mid-send is not reproduced.
+- How the platform's own alarm retry interacts with an alarm re-armed or deleted by another event while a handler runs.
 - Whether a request whose save committed after a 503 should still be sent (current behaviour) or held for a person.
 - The send timeout (10 s) and the 10-minute window are proposed test values, not confirmed limits of any bot.

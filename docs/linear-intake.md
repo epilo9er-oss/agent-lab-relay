@@ -81,12 +81,25 @@ After a delivery passes every check and matches a registered request, the intake
 | `parentCommentId` | no | string or null | `data.parentId` | missing or null: `null`, a top-level comment (held if a `data.parent` value is present); empty string or another type: 200 `held`; a non-empty string: a reply, 200 `ignored` unless its first line is a review result header (see [dispatch.md](dispatch.md)) |
 | `body` | yes | string, as delivered | `data.body` | not a string: 200 `held` (`ambiguous_comment`) |
 | `webhookTimestamp` | yes | integer, ms since the epoch | `webhookTimestamp` | missing, null, or not an integer: 400; more than 60 s from now: 401 |
-| `eventCreatedAt` | no | ISO 8601 string or null | top-level `createdAt` | missing, null, or unparseable: `null`. Informational only; no decision uses it |
+| `eventCreatedAt` | no | ISO 8601 string or null | top-level `createdAt` | missing, null, or unparseable: `null`. Used to check the written order of review results (see below) |
 | `receivedAt` | yes | ISO 8601 string | relay clock | always set |
 
 Two kinds of comment become events: top-level registered request comments (`parentCommentId` is `null`) and replies whose first line is a review result header (`parentCommentId` is the request comment). Result handling is described in [dispatch.md](dispatch.md).
 
 Other payload fields, such as `actor`, `url`, and `data.userId`, are not copied into the event.
+
+### How `eventCreatedAt` is used
+
+`eventCreatedAt` is the only time taken from the payload that a decision depends on. It is saved with the request comment, and a review result counts only if its own `eventCreatedAt` is later. Arrival order is never used.
+
+| Request comment | Result comment | Outcome |
+| --- | --- | --- |
+| set | set and later | the order check passes |
+| set | set and earlier | 200 `held` (`result_order_invalid`) |
+| set | set and equal | 200 `held` (`result_order_unknown`): the order cannot be told |
+| missing on either side | | 200 `held` (`result_order_unknown`) |
+
+Not yet confirmed, and left to the real-payload test (AGE-31): whether the top-level `createdAt` always equals the comment's own `data.createdAt`, and whether its precision is enough to order a reply written very soon after its parent. If it is not, genuine results will be held, never confirmed in the wrong order.
 
 ### Keeping the event independent of any bot
 
