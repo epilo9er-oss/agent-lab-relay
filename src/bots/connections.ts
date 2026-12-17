@@ -23,14 +23,17 @@ export const BOT_CONNECTIONS = {
 /**
  * Sends each reference with the adapter registered for its target label.
  * A label that is not a `webhook` connection above, or has no adapter, is
- * refused (held), so nothing is sent to a bot whose route is not set up.
+ * refused (held), so nothing is sent to a bot whose route is not set up,
+ * and one bot's adapter is never used for another label. `connections`
+ * defaults to BOT_CONNECTIONS; tests pass their own table.
  */
-export function routeByTarget(adapters: Readonly<Record<string, DispatchSender>>): DispatchSender {
+export function routeByTarget(
+  adapters: Readonly<Record<string, DispatchSender>>,
+  connections: Readonly<Record<string, "webhook" | "signal">> = BOT_CONNECTIONS,
+): DispatchSender {
   return {
     async send(ref: DispatchRef): Promise<SendOutcome> {
-      const connection = Object.hasOwn(BOT_CONNECTIONS, ref.target)
-        ? BOT_CONNECTIONS[ref.target as keyof typeof BOT_CONNECTIONS]
-        : undefined;
+      const connection = Object.hasOwn(connections, ref.target) ? connections[ref.target] : undefined;
       const adapter = Object.hasOwn(adapters, ref.target) ? adapters[ref.target] : undefined;
       if (connection !== "webhook" || !adapter) return { kind: "refused", reason: "no_connection" };
       return adapter.send(ref);

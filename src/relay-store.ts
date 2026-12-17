@@ -954,13 +954,6 @@ export class RelayStore extends DurableObject<Env> {
     }
     if (written < original) return held("result_order_invalid");
 
-    // The published sequence must stay a non-negative safe integer. At the
-    // limit nothing is confirmed or recorded; the result is held instead.
-    const current = this.sql.exec<{ seq: number }>(`SELECT seq FROM result_signal WHERE id = 1`).one().seq;
-    if (!(current < Number.MAX_SAFE_INTEGER) && q.first_result_id !== sub.resultCommentId) {
-      return held("sequence_limit");
-    }
-
     // A valid result. The same confirmed comment again changes nothing.
     if (q.first_result_id === sub.resultCommentId) return { outcome: "duplicate" };
     const isNew =
@@ -1021,6 +1014,21 @@ export class RelayStore extends DurableObject<Env> {
     const open = q.status === "sending" || q.status === "acknowledged" || q.status === "needs_check";
     if (!open || !(parseOr(sub.receivedAt, Infinity) < parseOr(q.expires_at, Infinity))) {
       return held("result_after_close");
+    }
+
+    // The published sequence must stay a non-negative safe integer. Checked
+    // only here, right before the one place that raises it, so every rule
+    // above (same result, second result, result before send or after close)
+    // applies unchanged at the limit. At the limit nothing is confirmed and
+    // the candidate recorded above is removed again: no partial confirmation.
+    const current = this.sql.exec<{ seq: number }>(`SELECT seq FROM result_signal WHERE id = 1`).one().seq;
+    if (!(current < Number.MAX_SAFE_INTEGER)) {
+      this.sql.exec(
+        `DELETE FROM result_candidates WHERE request_id = ? AND result_comment_id = ?`,
+        sub.requestId,
+        sub.resultCommentId,
+      );
+      return held("sequence_limit");
     }
 
     // Confirm: store the first result ID and raise the sequence together.

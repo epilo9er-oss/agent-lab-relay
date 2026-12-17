@@ -152,7 +152,7 @@ A result that fails a check changes no state and is not counted as a candidate.
 | A different valid result on an `expired`, `cancelled` or `held` request | Keep that state and its `check_reason`; record the second ID and the time in `conflict_result_id` / `conflict_at`; answer `held` (`duplicate_result`) | unchanged |
 | A valid result for a request still `pending` | Hold it (`result_before_send`) and remove the reservation so it is never sent | unchanged |
 | A valid result after the request closed (`expired`, `cancelled`, `held`) | `held` (`result_after_close`) | unchanged |
-| A valid new result while the sequence is at `Number.MAX_SAFE_INTEGER` | Nothing is confirmed or recorded; `held` (`sequence_limit`) | unchanged |
+| A valid new result that would be confirmed while the sequence is at `Number.MAX_SAFE_INTEGER` | Checked only right before the increment, after every row above; nothing is confirmed or recorded; `held` (`sequence_limit`) | unchanged |
 
 The same result comment again is always `duplicate` and changes nothing; a different one is always `held` (`duplicate_result`). Every valid result comment is kept in `result_candidates`, which is how a second result is noticed even when it arrives before the first is confirmed. The sequence lives in `result_signal` (one row, starts at 0, `CHECK (seq >= 0)`). The only statement that changes it is `UPDATE result_signal SET seq = seq + 1`, run in the same transaction that sets `first_result_id`; no code lowers it. `GET /v1/muse/signal` publishes it (see [bots-and-signal.md](bots-and-signal.md)).
 

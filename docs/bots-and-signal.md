@@ -34,7 +34,7 @@ The store decides whether a request may be sent (registered, active, unexpired, 
 }
 ```
 
-Only these seven fields, copied one by one. No comment text, no question, no target label, no attempt ID and no secret. `issue` is the issue UUID the relay verified the request comment on. Grok looks everything up again through its own authenticated Linear connection; the body only says where to look.
+Only these seven fields, copied one by one. No comment text, no question, no target label, no attempt ID and no secret. `issue` is always the Linear issue UUID the relay verified the request comment on, never the display key (such as `AGE-00`); a UUID does not change when an issue moves to another team. Every UUID in this repository is synthetic (`00000000-0000-4000-8000-…`). Grok looks everything up again through its own authenticated Linear connection; the body only says where to look.
 
 Headers: `content-type: application/json` and `authorization: Bearer <key>`. Redirects are not followed (`redirect: "manual"`), so the key cannot be forwarded elsewhere.
 
@@ -61,7 +61,14 @@ No real value is in this repository. Local mock mode uses `MOCK_GROK_CONNECTION`
 | Transport error, connection lost | unknown, `send_failed` | `needs_check` |
 | No answer within the send timeout (10 s) | unknown, `send_timeout` | `needs_check` |
 
-None of these sends again. `held` and `needs_check` both wait for a person; a valid result that still arrives before expiry is matched as before (see docs/dispatch.md).
+None of these sends again, and both states wait for a person, but a result that arrives later is handled differently:
+
+| State after the send | A valid result that arrives later | Sequence |
+| --- | --- | --- |
+| `held` (429, any other 4xx or 5xx, `no_connection`) | `held` (`result_after_close`): not confirmed | unchanged; Muse is not woken |
+| `needs_check` (lost answer, timeout, unexpected status) | Confirmed as the first result if it arrives before expiry | +1 |
+
+So after a `held` send, an operator who finds a real result in Linear has to handle it by hand; the relay will not raise the sequence for it. 5xx stays in `held`: Grok's routine documentation says any answer other than 200 means no run started.
 
 ### Real sending stays off
 
@@ -78,15 +85,21 @@ The only transport the relay uses is the recording transport in `RelayStore.mock
 | Rule | How |
 | --- | --- |
 | Only `v` and `seq` | The 200 body is built from those two fields only. No pending flag, issue, comment or account ID, comment text or key |
-| `seq` is a non-negative safe integer | Checked before every answer; anything else is 503 (`signal_unavailable`) and Muse keeps its last good value. The store also stops at `Number.MAX_SAFE_INTEGER`: a result that would go past it is held (`sequence_limit`) without changing anything |
+| `seq` is a non-negative safe integer | Checked before every answer; anything else is 503 (`signal_unavailable`) and Muse keeps its last good value. The store also stops at `Number.MAX_SAFE_INTEGER`: only a result that would actually raise the sequence is held there (`sequence_limit`), with nothing confirmed or recorded; every other result rule (same result, second result, result before send or after close) applies first, unchanged |
 | Not cached | `Cache-Control: no-store` on every answer, including errors |
-| Excessive polling limited | A token bucket in the Durable Object: 5 reads at once, one more every 12 s. Over the limit: 429 with `Retry-After`. A refused read touches no table. Muse's 60 s polling uses one read a minute |
+| Excessive polling limited | A token bucket in the Durable Object: 5 reads at once, one more every 12 s. Over the limit: 429 with `Retry-After`. A refused read skips the SQL read. Muse's 60 s polling uses one read a minute |
 | Read only | Reading never changes the sequence |
 | Other methods | 405 with `Allow: GET`. The query string is ignored |
 
 Like the intake, the route exists only in local mock mode until a deployment is approved; in any other mode it is 404 and opens no store.
 
-The bucket is global for the environment (one Durable Object) and lives in memory, so it starts full after a restart. It protects the relay's cost and the free-tier limits, but a flood from someone else can also delay Muse's reads; Muse then keeps its last value and reads again later.
+What the bucket does and does not protect:
+
+- It saves the SQLite read for reads over the limit. It does not reduce requests: every read, refused or not, still counts as one Worker request and one Durable Object request, so it does not keep a deployment within the free-tier request limits.
+- It is global for the environment (one Durable Object), not per client, and lives in memory, so it starts full after a restart.
+- Muse can get 429 too. Anyone who knows the URL and reads more than about five times a minute uses up the bucket, and Muse's reads are then refused until it refills. Muse's hook must keep its last good value on 429 or 503 and follow `Retry-After`.
+
+A per-client limit in front of the Worker is to be decided before any public deployment; this change keeps the bucket as it is.
 
 ### Muse's confirmation reply does not change the sequence
 
@@ -108,5 +121,5 @@ The two patterns cannot both match one line, and the tests check near misses suc
 
 - Real Grok calls, the real URL and key, webhook registration and deployment.
 - Whether Grok's routine answers 200 immediately, and its real error codes.
-- A platform-level rate limit (for example a Cloudflare rate-limiting rule in front of the Worker); the bucket above still costs one Durable Object request per read.
+- A platform-level, per-client rate limit (for example a Cloudflare rate-limiting rule or binding in front of the Worker). The bucket above still costs one Worker and one Durable Object request per read.
 - Muse's own hook state (`seen`, `processed`), its ledger and the report to the first conversation.
