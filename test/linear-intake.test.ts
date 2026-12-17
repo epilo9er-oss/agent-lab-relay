@@ -55,7 +55,7 @@ interface DeliverOptions {
   now?: number;
   deliveryId?: string;
   /** Raw body to send instead of JSON.stringify(event). */
-  raw?: string;
+  raw?: string | Uint8Array<ArrayBuffer>;
   /** Signature header value; defaults to a valid one, null omits it. */
   signature?: string | null;
   signWith?: string;
@@ -67,7 +67,9 @@ interface DeliverOptions {
 async function deliver(event: Body | null, opts: DeliverOptions) {
   const raw = opts.raw ?? JSON.stringify(event);
   const signature =
-    opts.signature === undefined ? await signLinearBody(raw, opts.signWith ?? CONFIG.signingSecret) : opts.signature;
+    opts.signature === undefined
+      ? await signLinearBody(typeof raw === "string" ? raw : raw.buffer, opts.signWith ?? CONFIG.signingSecret)
+      : opts.signature;
   const headers = new Headers({ "content-type": "application/json; charset=utf-8" });
   if (signature !== null) headers.set("linear-signature", signature);
   if (opts.deliveryId !== "") headers.set("linear-delivery", opts.deliveryId ?? crypto.randomUUID());
@@ -116,16 +118,28 @@ describe("normal path", () => {
   });
 
   it("serves the route through the Worker in local mock mode", async () => {
-    const raw = JSON.stringify(commentEvent({ data: { id: crypto.randomUUID() } }, Date.now()));
-    const res = await exports.default.fetch(PATH, {
+    // The Worker always opens the store by one fixed name. Point that name
+    // at a store of this test's own so the outcome can be asserted exactly.
+    const namespace = env.RELAY_STORE;
+    const isolatedId = namespace.idFromName(`intake-worker-${crypto.randomUUID()}`);
+    const isolated = {
+      idFromName: () => isolatedId,
+      get: (id: DurableObjectId) => namespace.get(id),
+    } as unknown as Env["RELAY_STORE"];
+    const raw = JSON.stringify(commentEvent({}, Date.now()));
+    const req = new Request(PATH, {
       method: "POST",
       headers: { "linear-signature": await signLinearBody(raw, CONFIG.signingSecret), "linear-delivery": "dlv-w" },
       body: raw,
-    });
-    // The shared default store may already hold this request from another
-    // run, so either first acceptance or a held conflict is fine here.
+    }) as Parameters<typeof worker.fetch>[0];
+
+    const res = await worker.fetch(req, { ...env, RELAY_STORE: isolated });
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(await res.json()).toEqual({ outcome: "accepted" });
+    const snap = await namespace.get(isolatedId).intakeSnapshot();
+    expect(snap.requests.map((r) => r.commentId)).toEqual([COMMENT_ID]);
+    expect(snap.reservations).toHaveLength(1);
   });
 
   it("answers within the 5 s budget even when storage hangs (503)", async () => {
@@ -389,15 +403,14 @@ describe("re-deliveries", () => {
  */
 describe("save failure, then a retry 61 s later", () => {
   const LATER = T0 + 61_000;
-  const rows: [string, boolean, boolean, number, number][] = [
-    // label, refresh timestamp, new delivery ID, expected status, dispatches
-    ["original timestamp + original delivery ID", false, false, 401, 0],
-    ["original timestamp + new delivery ID", false, true, 401, 0],
-    ["refreshed timestamp + original delivery ID", true, false, 200, 1],
-    ["refreshed timestamp + new delivery ID", true, true, 200, 1],
+  const rows = [
+    { label: "old timestamp, same delivery ID", refresh: false, newId: false, status: 401, dispatches: 0 },
+    { label: "old timestamp, new delivery ID", refresh: false, newId: true, status: 401, dispatches: 0 },
+    { label: "refreshed timestamp, same delivery ID", refresh: true, newId: false, status: 200, dispatches: 1 },
+    { label: "refreshed timestamp, new delivery ID", refresh: true, newId: true, status: 200, dispatches: 1 },
   ];
 
-  it.each(rows)("%s -> %i, mock dispatch %i", async (_label, refresh, newId, status, dispatches) => {
+  it.each(rows)("$label -> $status, mock dispatch $dispatches", async ({ refresh, newId, status, dispatches }) => {
     const inner = freshStore("retry");
     const store = failingStore(inner, 1);
 
@@ -431,6 +444,84 @@ describe("save failure, then a retry 61 s later", () => {
     };
     const res = await deliver(commentEvent({ type: "Issue" }), { store: broken });
     expect(res.status).toBe(503);
+  });
+});
+
+describe("review follow-ups: parent ID handling", () => {
+  // Each starts from an otherwise valid registered request comment.
+  const P = "00000000-0000-4000-8000-000000000009";
+  const cases: { label: string; data: Body; outcome: string; reason?: string }[] = [
+    { label: "parentId missing", data: {}, outcome: "accepted" },
+    { label: "parentId null", data: { parentId: null }, outcome: "accepted" },
+    { label: "parentId empty string", data: { parentId: "" }, outcome: "held", reason: "ambiguous_comment" },
+    { label: "parentId wrong type", data: { parentId: 7 }, outcome: "held", reason: "ambiguous_comment" },
+    { label: "parentId missing, parent object set", data: { parent: { id: P } }, outcome: "held", reason: "ambiguous_comment" },
+    { label: "parentId null, parent object set", data: { parentId: null, parent: { id: P } }, outcome: "held", reason: "ambiguous_comment" },
+    { label: "valid parentId (reply)", data: { parentId: P }, outcome: "ignored", reason: "not_top_level" },
+    { label: "valid parentId + parent object", data: { parentId: P, parent: { id: P } }, outcome: "ignored", reason: "not_top_level" },
+  ];
+
+  it.each(cases)("$label -> $outcome", async ({ data, outcome, reason }) => {
+    const store = freshStore("parent");
+    const res = await deliver(commentEvent({ data }), { store });
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(reason ? { outcome, reason } : { outcome });
+    const snap = await store.intakeSnapshot();
+    expect(snap.reservations).toHaveLength(outcome === "accepted" ? 1 : 0);
+    expect(snap.requests).toHaveLength(outcome === "accepted" ? 1 : 0);
+  });
+});
+
+describe("review follow-ups: malformed headers and bytes", () => {
+  it("rejects a Linear-Delivery value over 200 characters with 400 and saves nothing", async () => {
+    const store = freshStore("long-delivery");
+    const res = await deliver(commentEvent(), { store, deliveryId: "d".repeat(201) });
+    expect(res).toEqual({ status: 400, body: { error: "malformed_delivery_id" } });
+    expect(await store.intakeSnapshot()).toEqual({ requests: [], reservations: [], receipts: [] });
+  });
+
+  it("accepts a Linear-Delivery value of exactly 200 characters", async () => {
+    const res = await deliver(commentEvent(), { store: freshStore("max-delivery"), deliveryId: "d".repeat(200) });
+    expect(res).toEqual({ status: 200, body: { outcome: "accepted" } });
+  });
+
+  it("rejects invalid UTF-8 bytes with a valid signature with 400 and saves nothing", async () => {
+    const store = freshStore("bad-utf8");
+    const valid = new TextEncoder().encode(JSON.stringify(commentEvent()));
+    const bytes = new Uint8Array(valid.length + 1);
+    bytes.set(valid.subarray(0, valid.length - 1));
+    // 0xFF never appears in UTF-8; place it inside the JSON object.
+    bytes[valid.length - 1] = 0xff;
+    bytes[valid.length] = valid[valid.length - 1]!;
+    const res = await deliver(null, { store, raw: bytes });
+    expect(res).toEqual({ status: 400, body: { error: "malformed_body" } });
+    expect(await store.intakeSnapshot()).toEqual({ requests: [], reservations: [], receipts: [] });
+  });
+});
+
+describe("review follow-ups: re-delivery after expiry", () => {
+  it("ignores an accepted comment re-sent after expiry and adds no work", async () => {
+    const expiresAt = T0 + 10 * 60_000;
+    const config = validateIntakeConfig({
+      ...CONFIG,
+      requests: [{ ...REQUEST, expiresAt: new Date(expiresAt).toISOString() }],
+    });
+    const store = freshStore("expired-redeliver");
+    const first = await deliver(commentEvent({}, T0), { store, now: T0, config, deliveryId: "dlv-1" });
+    expect(first.body).toEqual({ outcome: "accepted" });
+    const before = await store.intakeSnapshot();
+
+    const later = expiresAt + 1;
+    const again = await deliver(commentEvent({}, later), { store, now: later, config, deliveryId: "dlv-2" });
+    expect(again).toEqual({ status: 200, body: { outcome: "ignored", reason: "request_expired" } });
+
+    const after = await store.intakeSnapshot();
+    expect(after.requests).toEqual(before.requests);
+    expect(after.reservations).toEqual(before.reservations);
+    expect(after.receipts.map((r) => [r.deliveryId, r.outcome, r.reason])).toEqual([
+      ["dlv-1", "accepted", null],
+      ["dlv-2", "ignored", "request_expired"],
+    ]);
   });
 });
 

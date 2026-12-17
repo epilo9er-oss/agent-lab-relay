@@ -146,11 +146,15 @@ export function classifyEvent(
   if (typeof body !== "string") return { kind: "hold", reason: "ambiguous_comment", commentId };
   if (!config.allowedIssueIds.includes(issueId)) return { kind: "ignore", reason: "issue_not_allowed", commentId };
 
-  // Linear's documented Comment example has no parentId, so a missing field
-  // is read as a top-level comment. Any value other than a string or null is
-  // ambiguous. The real payload is to be checked in the stage 1 field test.
+  // Linear's schema makes parentId nullable (null for a root comment) and its
+  // documented Comment example omits the field, so a missing or null
+  // parentId is read as a top-level comment, unless a `parent` value says
+  // otherwise. An empty string or any other type is ambiguous. The real
+  // payload is to be checked in the stage 1 field test.
+  const { parent } = data;
   if (typeof parentId === "string" && parentId !== "") return { kind: "ignore", reason: "not_top_level", commentId };
   if (parentId !== undefined && parentId !== null) return { kind: "hold", reason: "ambiguous_comment", commentId };
+  if (parent !== undefined && parent !== null) return { kind: "hold", reason: "ambiguous_comment", commentId };
 
   // Only CRLF becomes LF. Every other character is compared as written.
   const text = body.replace(/\r\n/g, "\n");
