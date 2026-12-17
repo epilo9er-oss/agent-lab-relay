@@ -1,6 +1,7 @@
 import { renderRequestComment, type IntakeConfig, type RegisteredRequest } from "./config";
 import { readBodyWithLimit } from "./body";
 import { optionalIsoTime, type RelayCommentEvent } from "./event";
+import { looksLikeResult, parseResultComment, type ParsedResult } from "./result";
 import { verifyLinearSignature } from "./signature";
 
 /**
@@ -15,6 +16,9 @@ import { verifyLinearSignature } from "./signature";
  *      -> 200 with "ignored" or "held" when out of scope or ambiguous
  *   5. Save the pending request and its dispatch reservation
  *      -> 200 once saved, 503 if saving fails or does not finish in time
+ *   5'. A reply whose first line is a review result header is checked
+ *      against the saved request instead (see ./result.ts and
+ *      docs/dispatch.md) -> 200 with the result outcome, 503 on failure
  *
  * Nothing before step 1 passes is used as data, and nothing is saved or
  * sent for a request answered with 400, 401, or 413. An accepted delivery is
@@ -49,13 +53,53 @@ export type HoldReason =
   | "request_mismatch"
   | "conflicting_comment";
 
+/** Why a result comment was held without confirming it. Set by the store. */
+export type ResultHoldReason =
+  | "result_malformed"
+  | "result_mismatch"
+  | "result_incomplete"
+  | "result_order_unknown"
+  | "result_order_invalid"
+  | "result_before_send"
+  | "result_after_close"
+  | "duplicate_result";
+
 export interface IntakeClaim {
   requestId: string;
   issueId: string;
   commentId: string;
   deliveryId: string;
   receivedAt: string;
+  /** Registered expiry, kept with the request so the send step can re-check it. */
+  expiresAt: string;
+  /** Registered target label. Not an address or credential. */
+  target: string;
+  /** When Linear says the comment was created, if known. Used to order results. */
+  commentCreatedAt: string | null;
 }
+
+/** A reply that looks like a review result, after authentication and scope checks. */
+export interface ResultSubmission {
+  /** Request ID from the result header; must be registered and active. */
+  requestId: string;
+  deliveryId: string;
+  receivedAt: string;
+  issueId: string;
+  /** The reply's parent comment, as delivered. */
+  parentCommentId: string;
+  /** The result comment's own ID. */
+  resultCommentId: string;
+  /** When Linear says the result comment was created, if known. */
+  createdAt: string | null;
+  /** Parsed fields, or null when the header matched but the layout did not. */
+  parsed: ParsedResult | null;
+}
+
+export type ResultOutcome =
+  | { outcome: "result_confirmed"; seq: number }
+  | { outcome: "duplicate" }
+  | { outcome: "held"; reason: ResultHoldReason }
+  | { outcome: "ignored"; reason: "unknown_request" };
 
 export type ClaimOutcome = "accepted" | "duplicate" | "reservation_restored" | "conflicting_comment";
 
@@ -78,6 +122,13 @@ export interface IntakeStore {
   claim(claim: IntakeClaim): Promise<{ outcome: ClaimOutcome }>;
   /** Records why a delivery was answered 200 without creating work. */
   recordReceipt(receipt: IntakeReceipt): Promise<void>;
+  /**
+   * Checks a result reply against the saved request and, for the first
+   * valid result, stores its ID and raises the result sequence in one
+   * transaction. Records the receipt either way. A store without it
+   * treats result replies like any other reply (ignored, not_top_level).
+   */
+  submitResult?(result: ResultSubmission): Promise<ResultOutcome>;
 }
 
 export interface IntakeDeps {
@@ -100,7 +151,8 @@ export interface IntakeDeps {
 type ResponseBody =
   | { outcome: "accepted" | "duplicate"; reason?: "reservation_restored" }
   | { outcome: "ignored"; reason: IgnoreReason }
-  | { outcome: "held"; reason: HoldReason }
+  | { outcome: "held"; reason: HoldReason | ResultHoldReason }
+  | { outcome: "result_confirmed" }
   | { error: string };
 
 function reply(body: ResponseBody, status: number): Response {
@@ -128,7 +180,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 type Classification =
   | { kind: "ignore"; reason: IgnoreReason; requestId?: string; commentId?: string }
   | { kind: "hold"; reason: HoldReason; requestId?: string; commentId?: string }
-  | { kind: "claim"; request: RegisteredRequest; webhookId: string; organizationId: string; issueId: string; commentId: string; body: string };
+  | { kind: "claim"; request: RegisteredRequest; webhookId: string; organizationId: string; issueId: string; commentId: string; body: string }
+  | { kind: "result"; request: RegisteredRequest; webhookId: string; organizationId: string; issueId: string; commentId: string; parentId: string; body: string };
 
 const REQUEST_HEADER = /^\[Agent Lab \| review_request \| (R-\d{4}-\d{4})\]$/;
 
@@ -166,7 +219,17 @@ export function classifyEvent(
   // otherwise. An empty string or any other type is ambiguous. The real
   // payload is to be checked in the stage 1 field test.
   const { parent } = data;
-  if (typeof parentId === "string" && parentId !== "") return { kind: "ignore", reason: "not_top_level", commentId };
+  if (typeof parentId === "string" && parentId !== "") {
+    // A reply. Only one whose first line is a result header is looked at
+    // further; every other reply is ignored as before.
+    if (!looksLikeResult(body)) return { kind: "ignore", reason: "not_top_level", commentId };
+    const requestId = parseResultHeaderRequestId(body);
+    const request = config.requests.find((r) => r.requestId === requestId);
+    if (!request) return { kind: "ignore", reason: "unknown_request", requestId, commentId };
+    if (!request.active) return { kind: "ignore", reason: "request_inactive", requestId, commentId };
+    if (now >= Date.parse(request.expiresAt)) return { kind: "ignore", reason: "request_expired", requestId, commentId };
+    return { kind: "result", request, webhookId, organizationId, issueId, commentId, parentId, body };
+  }
   if (parentId !== undefined && parentId !== null) return { kind: "hold", reason: "ambiguous_comment", commentId };
   if (parent !== undefined && parent !== null) return { kind: "hold", reason: "ambiguous_comment", commentId };
 
@@ -185,6 +248,11 @@ export function classifyEvent(
   if (text !== renderRequestComment(request)) return { kind: "hold", reason: "request_mismatch", requestId, commentId };
 
   return { kind: "claim", request, webhookId, organizationId, issueId, commentId, body };
+}
+
+function parseResultHeaderRequestId(body: string): string {
+  const firstLine = body.replace(/\r\n/g, "\n").split("\n", 1)[0] ?? "";
+  return /요청 (R-\d{4}-\d{4})\]$/.exec(firstLine)?.[1] ?? "";
 }
 
 export async function handleLinearEvent(request: Request, deps: IntakeDeps): Promise<Response> {
@@ -230,11 +298,16 @@ export async function handleLinearEvent(request: Request, deps: IntakeDeps): Pro
   }
 
   const receivedAt = new Date(now).toISOString();
-  const result = classifyEvent(event, deps.config, now);
+  const classified = classifyEvent(event, deps.config, now);
   const timeoutMs = deps.storeTimeoutMs ?? DEFAULT_STORE_TIMEOUT_MS;
+  // Looked up only for result replies; the store may be an RPC stub.
+  const result: Classification =
+    classified.kind === "result" && typeof deps.store.submitResult !== "function"
+      ? { kind: "ignore", reason: "not_top_level", commentId: classified.commentId }
+      : classified;
 
   try {
-    if (result.kind !== "claim") {
+    if (result.kind === "ignore" || result.kind === "hold") {
       const outcome = result.kind === "ignore" ? "ignored" : "held";
       await withDeadline(
         deps.store.recordReceipt({
@@ -260,14 +333,41 @@ export async function handleLinearEvent(request: Request, deps: IntakeDeps): Pro
       kind: "comment.create",
       issueId: result.issueId,
       commentId: result.commentId,
-      // Only top-level comments reach a claim (replies are ignored above).
-      parentCommentId: null,
+      // Request comments are top-level; result comments are replies.
+      parentCommentId: result.kind === "result" ? result.parentId : null,
       body: result.body,
       webhookTimestamp,
       eventCreatedAt: optionalIsoTime(event.createdAt),
       receivedAt,
     };
+    // Observation only. Nothing is sent because an event exists.
     deps.onEvent?.(relayEvent);
+
+    if (result.kind === "result") {
+      const out = await withDeadline(
+        deps.store.submitResult!({
+          requestId: result.request.requestId,
+          deliveryId,
+          receivedAt,
+          issueId: relayEvent.issueId,
+          parentCommentId: result.parentId,
+          resultCommentId: relayEvent.commentId,
+          createdAt: relayEvent.eventCreatedAt,
+          parsed: parseResultComment(result.body),
+        }),
+        timeoutMs,
+      );
+      switch (out.outcome) {
+        case "result_confirmed":
+          return reply({ outcome: "result_confirmed" }, 200);
+        case "duplicate":
+          return reply({ outcome: "duplicate" }, 200);
+        case "held":
+          return reply({ outcome: "held", reason: out.reason }, 200);
+        case "ignored":
+          return reply({ outcome: "ignored", reason: out.reason }, 200);
+      }
+    }
 
     const { outcome } = await withDeadline(
       deps.store.claim({
@@ -276,6 +376,9 @@ export async function handleLinearEvent(request: Request, deps: IntakeDeps): Pro
         commentId: relayEvent.commentId,
         deliveryId: relayEvent.deliveryId,
         receivedAt: relayEvent.receivedAt,
+        expiresAt: result.request.expiresAt,
+        target: result.request.target,
+        commentCreatedAt: relayEvent.eventCreatedAt,
       }),
       timeoutMs,
     );

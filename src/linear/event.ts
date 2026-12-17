@@ -24,10 +24,10 @@
  * from the saved dispatch reservation and that step's own send permission,
  * never from the existence of an event.
  *
- * Only the registered request comment reaches this type today, so
- * `parentCommentId` is always null here; replies are ignored before it. The
- * field is kept so that reply handling (a later issue) does not have to
- * change the shape.
+ * Two kinds of comment reach this type: the registered request comment
+ * (top-level, `parentCommentId` null) and a reply whose first line is a
+ * review result header (`parentCommentId` set; see ./result.ts). Every
+ * other reply is ignored before it.
  */
 export interface RelayCommentEvent {
   source: "linear";
@@ -40,13 +40,21 @@ export interface RelayCommentEvent {
   kind: "comment.create";
   issueId: string;
   commentId: string;
-  /** Optional. null for a top-level comment (payload field missing or null). */
+  /** Optional. null for a request comment (payload field missing or null); the parent for a result reply. */
   parentCommentId: string | null;
   /** Comment text exactly as delivered (CRLF not yet normalised). */
   body: string;
   /** When Linear sent the delivery, in ms since the epoch. */
   webhookTimestamp: number;
-  /** When the action happened in Linear, if the payload says so. Informational only. */
+  /**
+   * When the action happened in Linear, from the payload's top-level
+   * `createdAt`, if present. Used to check written order: it is saved with
+   * the request comment, and a result counts only if its own value is later.
+   * A missing value on either side, or equal values, hold the result
+   * (`result_order_unknown`); an earlier value is `result_order_invalid`.
+   * Whether this equals the comment's own `data.createdAt`, and its
+   * precision, are to be measured with real payloads (AGE-31).
+   */
   eventCreatedAt: string | null;
   /** When the relay accepted the delivery, by its own clock. */
   receivedAt: string;

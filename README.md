@@ -62,7 +62,7 @@ Local Durable Object data lives in `.wrangler/` (git-ignored). Delete that folde
 | HMAC-SHA256 of the raw body does not match `Linear-Signature` | 401 |
 | Body is not JSON, `webhookTimestamp` is missing, or `Linear-Delivery` is missing | 400 |
 | `webhookTimestamp` is more than 60,000 ms from now (checked on every delivery) | 401 |
-| Other source, workspace, issue, event type, edit, delete, reply, general comment, unknown or expired request | 200 `ignored` |
+| Other source, workspace, issue, event type, edit, delete, reply that is not a review result, general comment, unknown or expired request | 200 `ignored` |
 | A required value is missing or the comment does not match the registered text | 200 `held` |
 | First matching top-level comment | 200 `accepted`: pending request and dispatch reservation saved together |
 | The same comment again, under any delivery ID | 200 `duplicate`, nothing new dispatched |
@@ -76,9 +76,15 @@ target=Grok
 question=<the approved one-line question>
 ```
 
-Nothing is sent yet: the dispatch reservation is only stored.
-
 [docs/linear-intake.md](docs/linear-intake.md) explains the body-size limit and lists every field of the internal event an accepted delivery becomes.
+
+### Send step and review results (mock)
+
+Receiving a request never sends it. The Durable Object alarm sends due requests from their saved reservations, and only the run whose conditional update moves a request from `pending` to `sending` may send it. That update commits before the send starts. In local mock mode (`RELAY_DISPATCH=mock` in `wrangler.jsonc`) the only sender is an in-process mock that records the send in SQLite and makes no network call; tests run with sending off and drive it explicitly.
+
+A send that fails, loses its answer, or gets no valid result within 10 minutes becomes `needs_check` and is never sent again automatically. A reply under the request comment whose first line is a review result header is checked against the saved request; the first valid result is stored together with a +1 on the result sequence, a repeat is ignored, and a second different result holds the request without changing the sequence.
+
+[docs/dispatch.md](docs/dispatch.md) has the state table, the SQL of the send right, and the result rules.
 
 ### Offline runs
 
@@ -97,8 +103,9 @@ After `npm ci`, the mock needs no network access. Running `wrangler dev` directl
 | Path | Purpose |
 | --- | --- |
 | `src/index.ts` | Worker routes: `/health`, `/v1/linear/events`, `/mock/events`, `/mock/notify` |
-| `src/relay-store.ts` | `RelayStore` Durable Object: SQLite `events` table, plus the intake's requests, dispatch reservations, and receipts |
-| `src/linear/` | Webhook intake: body-size limit, signature check, scope filter, internal event format, approved-request config, mock fixture |
+| `src/relay-store.ts` | `RelayStore` Durable Object: SQLite `events` table, the intake's requests, dispatch reservations and receipts, the send step (alarm, send right, attempts), results and the result sequence |
+| `src/dispatch.ts` | Bot-independent send types: the reference passed to a sender, send outcomes, request states |
+| `src/linear/` | Webhook intake: body-size limit, signature check, scope filter, internal event format, review result parsing, approved-request config, mock fixture |
 | `src/outbound.ts` | The only place outbound requests may go through; it blocks every request |
 | `test/setup.ts` | Fails any test that tried a real network request (attempts are recorded by the miniflare outbound service in `vitest.config.ts`) |
 | `scripts/dev.mjs` | Cross-platform `npm run dev` wrapper that turns off Wrangler's own outbound requests |
@@ -139,6 +146,10 @@ npm run dev     # http://127.0.0.1:8787 에서 로컬 서버 실행
 ### Linear 웹훅 수신 (모의)
 
 `POST /v1/linear/events`는 Linear의 `Comment.create` 웹훅을 사전 등록한 검토 요청 한 건과 대조합니다. 원문 바이트 서명이 틀리거나 `webhookTimestamp`가 60,000ms를 넘게 차이 나면 401, 형식 오류는 400, 범위 밖 이벤트는 200으로 무시하거나 보류합니다. 처음 일치한 최상위 댓글만 발송 대기와 예약으로 저장하며, 저장에 실패하면 503을 반환합니다. 본문이 64KiB를 넘으면 실제로 읽은 바이트 수를 기준으로 413을 반환하고, 본문을 읽는 도중 스트림 오류가 나면 400을 반환합니다. 두 경우 모두 아무것도 저장하거나 발송하지 않습니다. 상한 근거와 내부 이벤트 필드는 [docs/linear-intake.md](docs/linear-intake.md)에 있습니다. 로컬 모의 모드에서만 동작하고 실제 발송은 하지 않습니다. 자세한 표는 위의 영어 섹션을 참고하세요.
+
+### 발송 단계와 검토 결과 (모의)
+
+요청을 받는 것만으로는 발송하지 않습니다. Durable Object 알람이 저장된 예약을 기준으로 발송하며, 조건부 갱신으로 `pending`을 `sending`으로 바꾼 실행만 발송권을 얻습니다. 이 갱신은 발송 전에 커밋됩니다. 로컬 모의 모드의 발송기는 SQLite에 기록만 하는 내부 모의 발송기이며 네트워크를 쓰지 않습니다. 발송 실패, 응답 유실, 10분 안에 유효한 결과가 없는 경우는 `needs_check`로 남기고 자동 재발송하지 않습니다. 원댓글 아래의 결과 답글은 저장된 요청과 대조하며, 최초 유효 결과 ID와 순번 +1을 한 트랜잭션으로 저장합니다. 같은 결과의 재전달은 무시하고, 다른 결과가 또 오면 순번을 바꾸지 않고 보류합니다. 자세한 내용은 [docs/dispatch.md](docs/dispatch.md)에 있습니다.
 
 ### 오프라인 실행
 
