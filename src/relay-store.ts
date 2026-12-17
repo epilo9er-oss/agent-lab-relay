@@ -20,6 +20,7 @@ import type {
   ResultSubmission,
 } from "./linear/intake";
 import { MOCK_INTAKE_CONFIG } from "./linear/mock-fixture";
+import type { DeliveryObservation } from "./linear/observe";
 import { RESULT_COMPLETE } from "./linear/result";
 
 /**
@@ -238,6 +239,37 @@ export class RelayStore extends DurableObject<Env> {
       )
     `);
     this.sql.exec(`INSERT INTO result_signal (id, seq) VALUES (1, 0) ON CONFLICT(id) DO NOTHING`);
+    // Field observation (AGE-31, field-observe mode). Metadata only, one row
+    // per delivery that passed the refusal checks; see src/linear/observe.ts.
+    // No comment body, payload value, signature, or secret is stored.
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS field_observations (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        delivery_id TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        linear_timestamp INTEGER,
+        webhook_timestamp INTEGER NOT NULL,
+        header_lag_ms INTEGER,
+        body_lag_ms INTEGER NOT NULL,
+        processing_ms INTEGER NOT NULL,
+        body_bytes INTEGER NOT NULL,
+        linear_event TEXT,
+        top_keys TEXT NOT NULL,
+        data_keys TEXT,
+        created_at_match INTEGER,
+        created_at_fraction_digits INTEGER,
+        data_created_at_fraction_digits INTEGER,
+        crlf_count INTEGER,
+        compared_request_id TEXT,
+        comment_match INTEGER,
+        first_mismatch_at INTEGER,
+        expected_around TEXT,
+        actual_around TEXT,
+        status INTEGER NOT NULL,
+        outcome TEXT,
+        reason TEXT
+      )
+    `);
     // Local mock sender only: what would have been sent. No network.
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS mock_sends (
@@ -338,6 +370,48 @@ export class RelayStore extends DurableObject<Env> {
 
   async recordReceipt(receipt: IntakeReceipt): Promise<void> {
     this.insertReceipt(receipt);
+  }
+
+  /** Saves one field observation row (metadata only). */
+  async recordObservation(o: DeliveryObservation): Promise<void> {
+    const flag = (v: boolean | null) => (v === null ? null : v ? 1 : 0);
+    this.sql.exec(
+      `INSERT INTO field_observations
+         (delivery_id, received_at, linear_timestamp, webhook_timestamp, header_lag_ms, body_lag_ms,
+          processing_ms, body_bytes, linear_event, top_keys, data_keys, created_at_match,
+          created_at_fraction_digits, data_created_at_fraction_digits, crlf_count,
+          compared_request_id, comment_match, first_mismatch_at, expected_around, actual_around,
+          status, outcome, reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      o.deliveryId,
+      o.receivedAt,
+      o.linearTimestamp,
+      o.webhookTimestamp,
+      o.headerLagMs,
+      o.bodyLagMs,
+      o.processingMs,
+      o.bodyBytes,
+      o.linearEvent,
+      JSON.stringify(o.topKeys),
+      o.dataKeys === null ? null : JSON.stringify(o.dataKeys),
+      flag(o.createdAtMatch),
+      o.createdAtFractionDigits,
+      o.dataCreatedAtFractionDigits,
+      o.crlfCount,
+      o.comparedRequestId,
+      flag(o.commentMatch),
+      o.firstMismatchAt,
+      o.expectedAround,
+      o.actualAround,
+      o.status,
+      o.outcome,
+      o.reason,
+    );
+  }
+
+  /** Raw field observation rows, oldest first, for tests and inspection. */
+  async observationRows(): Promise<Record<string, SqlStorageValue>[]> {
+    return this.sql.exec(`SELECT * FROM field_observations ORDER BY seq`).toArray();
   }
 
   /** Read-only view of the intake tables for tests and local inspection. */

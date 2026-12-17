@@ -1,6 +1,6 @@
 # Linear webhook intake: body-size limit and internal event format
 
-This note covers `POST /v1/linear/events` in local mock mode. All IDs and secrets in the code and tests are synthetic.
+This note covers `POST /v1/linear/events` in local mock mode. The field-observe test mode runs the same checks with its scope from Workers Secrets; see [field-observe.md](field-observe.md). All IDs and secrets in the code and tests are synthetic.
 
 ## Order of checks
 

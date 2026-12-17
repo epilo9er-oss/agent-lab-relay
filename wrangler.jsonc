@@ -3,8 +3,13 @@
   "name": "agent-lab-relay",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
-  // No account_id or routes: this config is for local development only.
+  // No account_id or routes. The top level is for local development only:
+  // it runs the local mock and must never be deployed. It has no public
+  // address (no workers.dev, no preview URLs, no routes). The one deployable
+  // target is `env.test` below; give the account with the
+  // CLOUDFLARE_ACCOUNT_ID environment variable when deploying, never here.
   "workers_dev": false,
+  "preview_urls": false,
   // Opt this project out of Wrangler usage metrics. This does not stop every
   // request Wrangler makes on its own; `npm run dev` (scripts/dev.mjs) also
   // turns off the request.cf data download and the banner. See README.
@@ -19,5 +24,26 @@
   "durable_objects": {
     "bindings": [{ "name": "RELAY_STORE", "class_name": "RelayStore" }]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RelayStore"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RelayStore"] }],
+  // AGE-31 field test: observe real Linear deliveries, send nothing.
+  // `npx wrangler deploy --env test` deploys the Worker
+  // `agent-lab-relay-test` with its own Durable Object storage. Bindings and
+  // vars are not inherited from the top level, so they are declared again.
+  // The intake scope and signing secret are Workers Secrets
+  // (LINEAR_WEBHOOK_SECRET, RELAY_INTAKE_SCOPE); without them the intake
+  // answers 503. See docs/field-observe.md.
+  "env": {
+    "test": {
+      "workers_dev": true,
+      "preview_urls": false,
+      "vars": {
+        "RELAY_MODE": "field-observe",
+        "RELAY_DISPATCH": "off"
+      },
+      "durable_objects": {
+        "bindings": [{ "name": "RELAY_STORE", "class_name": "RelayStore" }]
+      },
+      "observability": { "enabled": true, "head_sampling_rate": 1 }
+    }
+  }
 }

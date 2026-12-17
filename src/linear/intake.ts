@@ -2,6 +2,7 @@ import { renderRequestComment, type IntakeConfig, type RegisteredRequest } from 
 import { readBodyWithLimit } from "./body";
 import { optionalIsoTime, type RelayCommentEvent } from "./event";
 import { confirmationRequestId, looksLikeConfirmation } from "./confirmation";
+import { describeDelivery, type DeliveryObservation, type ObservedDelivery } from "./observe";
 import { looksLikeResult, parseResultComment, type ParsedResult } from "./result";
 import { verifyLinearSignature } from "./signature";
 
@@ -151,7 +152,17 @@ export interface IntakeDeps {
    * The hook must not send anything.
    */
   onEvent?: (event: RelayCommentEvent) => void;
+  /**
+   * Field observation (field-observe mode only). Called once per delivery
+   * that passed every refusal check, after its answer is decided, with
+   * metadata only (see ./observe.ts). It cannot change the answer: a
+   * failure or timeout here is swallowed. Never called for 400/401/413.
+   */
+  observe?: (observation: DeliveryObservation) => Promise<void>;
 }
+
+/** Time allowed for writing one observation row. */
+export const OBSERVE_TIMEOUT_MS = 1_000;
 
 type ResponseBody =
   | { outcome: "accepted" | "duplicate"; reason?: "reservation_restored" }
@@ -268,6 +279,44 @@ function parseResultHeaderRequestId(body: string): string {
 }
 
 export async function handleLinearEvent(request: Request, deps: IntakeDeps): Promise<Response> {
+  const observe = deps.observe;
+  if (!observe) return processDelivery(request, deps);
+
+  const startedAt = deps.now();
+  const tap: { seen?: ObservedDelivery } = {};
+  const response = await processDelivery(request, deps, (s) => {
+    tap.seen = s;
+  });
+  const seen = tap.seen;
+  if (!seen) return response;
+  let outcome: string | null = null;
+  let reason: string | null = null;
+  try {
+    const answer = (await response.clone().json()) as { outcome?: unknown; reason?: unknown; error?: unknown };
+    outcome = typeof answer.outcome === "string" ? answer.outcome : typeof answer.error === "string" ? answer.error : null;
+    reason = typeof answer.reason === "string" ? answer.reason : null;
+  } catch {
+    // Every intake answer is JSON; leave both null if not.
+  }
+  try {
+    const observation = describeDelivery(
+      seen,
+      deps.config,
+      { status: response.status, outcome, reason },
+      Math.max(0, deps.now() - startedAt),
+    );
+    await withDeadline(observe(observation), OBSERVE_TIMEOUT_MS);
+  } catch {
+    // Observation is best effort and never changes the answer.
+  }
+  return response;
+}
+
+async function processDelivery(
+  request: Request,
+  deps: IntakeDeps,
+  onSeen?: (seen: ObservedDelivery) => void,
+): Promise<Response> {
   if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405);
 
   let rawBody: ArrayBuffer;
@@ -310,6 +359,7 @@ export async function handleLinearEvent(request: Request, deps: IntakeDeps): Pro
   }
 
   const receivedAt = new Date(now).toISOString();
+  onSeen?.({ deliveryId, receivedAt, now, bodyBytes: rawBody.byteLength, headers: request.headers, event });
   const classified = classifyEvent(event, deps.config, now);
   const timeoutMs = deps.storeTimeoutMs ?? DEFAULT_STORE_TIMEOUT_MS;
   // Looked up only for result replies; the store may be an RPC stub.
