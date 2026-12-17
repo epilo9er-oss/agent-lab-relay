@@ -1,10 +1,13 @@
 import { renderRequestComment, type IntakeConfig, type RegisteredRequest } from "./config";
+import { readBodyWithLimit } from "./body";
+import { optionalIsoTime, type RelayCommentEvent } from "./event";
 import { verifyLinearSignature } from "./signature";
 
 /**
  * POST /v1/linear/events
  *
  * Order of checks, each on every delivery including retries:
+ *   0. Body size, counted on the bytes actually read -> 413 over the limit
  *   1. Signature over the raw body bytes            -> 401 on failure
  *   2. JSON shape and required envelope fields      -> 400 on failure
  *   3. webhookTimestamp within 60,000 ms of now     -> 401 on failure
@@ -13,8 +16,9 @@ import { verifyLinearSignature } from "./signature";
  *   5. Save the pending request and its dispatch reservation
  *      -> 200 once saved, 503 if saving fails or does not finish in time
  *
- * Nothing before step 1 passes is used as data, and nothing is saved for a
- * request answered with 400 or 401. The Linear-Delivery ID is kept only for
+ * Nothing before step 1 passes is used as data, and nothing is saved or
+ * sent for a request answered with 400, 401, or 413. An accepted delivery is
+ * turned into a `RelayCommentEvent` (see ./event.ts) before it is saved. The Linear-Delivery ID is kept only for
  * tracking: whether a comment was already handled is decided by request ID
  * and comment ID, never by the delivery ID alone.
  */
@@ -81,6 +85,11 @@ export interface IntakeDeps {
   store: IntakeStore;
   now: () => number;
   storeTimeoutMs?: number;
+  /**
+   * Called with the internal event of each delivery that reaches the save
+   * step. Test and inspection hook only; it must not send anything.
+   */
+  onEvent?: (event: RelayCommentEvent) => void;
 }
 
 type ResponseBody =
@@ -114,7 +123,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 type Classification =
   | { kind: "ignore"; reason: IgnoreReason; requestId?: string; commentId?: string }
   | { kind: "hold"; reason: HoldReason; requestId?: string; commentId?: string }
-  | { kind: "claim"; request: RegisteredRequest; commentId: string };
+  | { kind: "claim"; request: RegisteredRequest; webhookId: string; organizationId: string; issueId: string; commentId: string; body: string };
 
 const REQUEST_HEADER = /^\[Agent Lab \| review_request \| (R-\d{4}-\d{4})\]$/;
 
@@ -170,13 +179,21 @@ export function classifyEvent(
   if (now >= Date.parse(request.expiresAt)) return { kind: "ignore", reason: "request_expired", requestId, commentId };
   if (text !== renderRequestComment(request)) return { kind: "hold", reason: "request_mismatch", requestId, commentId };
 
-  return { kind: "claim", request, commentId };
+  return { kind: "claim", request, webhookId, organizationId, issueId, commentId, body };
 }
 
 export async function handleLinearEvent(request: Request, deps: IntakeDeps): Promise<Response> {
   if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405);
 
-  const rawBody = await request.arrayBuffer();
+  let rawBody: ArrayBuffer;
+  try {
+    const read = await readBodyWithLimit(request);
+    if (!read.ok) return reply({ error: "body_too_large" }, 413);
+    rawBody = read.bytes;
+  } catch {
+    // The client stopped sending or the stream failed. Nothing was read as data.
+    return reply({ error: "unreadable_body" }, 400);
+  }
   const signed = await verifyLinearSignature(
     rawBody,
     request.headers.get("linear-signature"),
@@ -229,13 +246,30 @@ export async function handleLinearEvent(request: Request, deps: IntakeDeps): Pro
         : reply({ outcome: "held", reason: result.reason }, 200);
     }
 
+    const relayEvent: RelayCommentEvent = {
+      source: "linear",
+      deliveryId,
+      webhookId: result.webhookId,
+      organizationId: result.organizationId,
+      kind: "comment.create",
+      issueId: result.issueId,
+      commentId: result.commentId,
+      // Only top-level comments reach a claim (replies are ignored above).
+      parentCommentId: null,
+      body: result.body,
+      webhookTimestamp,
+      eventCreatedAt: optionalIsoTime(event.createdAt),
+      receivedAt,
+    };
+    deps.onEvent?.(relayEvent);
+
     const { outcome } = await withDeadline(
       deps.store.claim({
         requestId: result.request.requestId,
-        issueId: result.request.issueId,
-        commentId: result.commentId,
-        deliveryId,
-        receivedAt,
+        issueId: relayEvent.issueId,
+        commentId: relayEvent.commentId,
+        deliveryId: relayEvent.deliveryId,
+        receivedAt: relayEvent.receivedAt,
       }),
       timeoutMs,
     );

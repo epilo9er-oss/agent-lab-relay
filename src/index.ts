@@ -46,7 +46,12 @@ export default {
     // synthetic fixture; in any other mode it does not exist.
     if (url.pathname === LINEAR_EVENTS_PATH) {
       if (env.RELAY_MODE !== LOCAL_MOCK_MODE) return json({ error: "not_found" }, 404);
-      const store: IntakeStore = getStore(env);
+      // The store is opened only when a delivery gets as far as saving, so a
+      // request refused earlier (413, 401, 400) never touches storage.
+      const store: IntakeStore = {
+        claim: (claim) => getStore(env).claim(claim),
+        recordReceipt: (receipt) => getStore(env).recordReceipt(receipt),
+      };
       return handleLinearEvent(request, { config: MOCK_INTAKE_CONFIG, store, now: Date.now });
     }
 
