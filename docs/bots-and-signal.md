@@ -42,7 +42,7 @@ Headers: `content-type: application/json` and `authorization: Bearer <key>`. Red
 
 | Value | Kind | Name a deployment would use |
 | --- | --- | --- |
-| Grok routine URL | Plain variable, fixed per deployment | `GROK_WEBHOOK_URL` |
+| Grok routine URL | Workers Secret, fixed per deployment (kept out of the repository) | `GROK_WEBHOOK_URL` |
 | Grok Bearer key | Workers Secret | `GROK_WEBHOOK_KEY` |
 | Linear signing secret | Workers Secret, separate from the Grok key | (registered with the intake scope) |
 
@@ -72,7 +72,7 @@ So after a `held` send, an operator who finds a real result in Linear has to han
 
 ### Real sending stays off
 
-The only transport the relay uses is the recording transport in `RelayStore.mockSender`: it writes the request to the `mock_sends` table (the key replaced by `Bearer [redacted]`) and answers 200. `src/` has no `fetch` call, and `src/outbound.ts` still blocks every outbound request. Tests also fail on any request that reaches the network boundary (`test/setup.ts`).
+In local mock mode the only transport is the recording transport in `RelayStore.mockSender`: it writes the request to the `mock_sends` table (the key replaced by `Bearer [redacted]`) and answers 200, with no network call. `src/outbound.ts` still blocks the `/mock/notify` demonstration. The one real transport (`src/bots/http.ts`, AGE-32) is used only in field-grok mode with every switch on, and only for the one configured Grok URL; see [grok-dispatch.md](grok-dispatch.md). Tests fail on any request that reaches the network boundary (`test/setup.ts`).
 
 ## Muse signal
 
@@ -119,7 +119,7 @@ The two patterns cannot both match one line, and the tests check near misses suc
 
 ## Not covered here
 
-- Real Grok calls, the real URL and key, webhook registration and deployment.
+- Real Grok calls, the real URL and key, webhook registration and deployment. The field-grok test mode that can make the real call is described in [grok-dispatch.md](grok-dispatch.md).
 - Whether Grok's routine answers 200 immediately, and its real error codes.
 - A platform-level, per-client rate limit (for example a Cloudflare rate-limiting rule or binding in front of the Worker). The bucket above still costs one Worker and one Durable Object request per read.
 - Muse's own hook state (`seen`, `processed`), its ledger and the report to the first conversation.

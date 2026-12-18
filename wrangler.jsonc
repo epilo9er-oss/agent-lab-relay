@@ -5,8 +5,8 @@
   "compatibility_date": "2026-12-01",
   // No account_id or routes. The top level is for local development only:
   // it runs the local mock and must never be deployed. It has no public
-  // address (no workers.dev, no preview URLs, no routes). The one deployable
-  // target is `env.test` below; give the account with the
+  // address (no workers.dev, no preview URLs, no routes). The deployable
+  // targets are `env.test` and `env.grok` below; give the account with the
   // CLOUDFLARE_ACCOUNT_ID environment variable when deploying, never here.
   "workers_dev": false,
   "preview_urls": false,
@@ -38,6 +38,25 @@
       "preview_urls": false,
       "vars": {
         "RELAY_MODE": "field-observe",
+        "RELAY_DISPATCH": "off"
+      },
+      "durable_objects": {
+        "bindings": [{ "name": "RELAY_STORE", "class_name": "RelayStore" }]
+      },
+      "observability": { "enabled": true, "head_sampling_rate": 1 }
+    },
+    // AGE-32 Grok-only send test. `npx wrangler deploy --env grok` deploys
+    // the Worker `agent-lab-relay-grok` with its own, empty Durable Object
+    // storage (nothing carried over from env.test). Sending stays off as
+    // configured here: it turns on only when RELAY_DISPATCH is "grok" AND the
+    // Secrets LINEAR_WEBHOOK_SECRET, RELAY_INTAKE_SCOPE, GROK_WEBHOOK_URL and
+    // GROK_WEBHOOK_KEY are all valid. Switching it on is a separate approved
+    // deploy step (`--var RELAY_DISPATCH:grok`). See docs/grok-dispatch.md.
+    "grok": {
+      "workers_dev": true,
+      "preview_urls": false,
+      "vars": {
+        "RELAY_MODE": "field-grok",
         "RELAY_DISPATCH": "off"
       },
       "durable_objects": {
