@@ -91,7 +91,7 @@ In local mock mode the only transport is the recording transport in `RelayStore.
 | Read only | Reading never changes the sequence |
 | Other methods | 405 with `Allow: GET`. The query string is ignored |
 
-Like the intake, the route exists only in local mock mode until a deployment is approved; in any other mode it is 404 and opens no store.
+The route exists only in local mock mode and in the `field-muse` test mode (AGE-33, [muse-hook.md](muse-hook.md)); in any other mode it is 404 and opens no store. Each served read is counted per minute in `signal_reads` (counts only); refused reads are not written.
 
 What the bucket does and does not protect:
 
@@ -115,6 +115,8 @@ After checking a Grok result, Muse leaves one reply in the same thread. Its firs
 | `PM 확인 · 요청 R-…` | `src/linear/confirmation.ts` | Recorded as `ignored` (`confirmation_reply`); never a result, never changes the sequence or the request |
 | Anything else | | Ignored as an ordinary reply (`not_top_level`) |
 
+The relay checks only the first line. Muse's own check before reusing an existing reply (AGE-33) also needs the `요청 ID:` and `결과 댓글 ID:` lines on lines 2 and 3 (`parseConfirmationComment`); see [muse-hook.md](muse-hook.md).
+
 The two patterns cannot both match one line, and the tests check near misses such as `검토 결과 확인 · 요청` (neither). A Muse reply that reused the result header would be counted as a second valid result and stop the request (`duplicate_result_held`); a test shows this, which is why the work types must stay apart.
 
 ## Not covered here
@@ -122,4 +124,4 @@ The two patterns cannot both match one line, and the tests check near misses suc
 - Real Grok calls, the real URL and key, webhook registration and deployment. The field-grok test mode that can make the real call is described in [grok-dispatch.md](grok-dispatch.md).
 - Whether Grok's routine answers 200 immediately, and its real error codes.
 - A platform-level, per-client rate limit (for example a Cloudflare rate-limiting rule or binding in front of the Worker). The bucket above still costs one Worker and one Durable Object request per read.
-- Muse's own hook state (`seen`, `processed`), its ledger and the report to the first conversation.
+- Muse's own hook state (`seen`, `processed`), its ledger and the report to the first conversation: see [muse-hook.md](muse-hook.md) (AGE-33).

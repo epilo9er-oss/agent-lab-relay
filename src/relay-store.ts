@@ -10,6 +10,7 @@ import {
 import { routeByTarget } from "./bots/connections";
 import { createGrokSender, type HttpTransport } from "./bots/grok";
 import { FIELD_GROK_MODE, loadFieldGrokSetup } from "./bots/grok-field";
+import { FIELD_MUSE_MODE, loadFieldMuseSetup } from "./bots/muse-field";
 import { MOCK_GROK_CONNECTION } from "./bots/mock-grok";
 import type { RegisteredRequest } from "./linear/config";
 import type {
@@ -240,6 +241,15 @@ export class RelayStore extends DurableObject<Env> {
       )
     `);
     this.sql.exec(`INSERT INTO result_signal (id, seq) VALUES (1, 0) ON CONFLICT(id) DO NOTHING`);
+    // Served signal reads per UTC minute (AGE-33), counted apart from AI runs
+    // and Linear reads. Counts only: no client address, header or body.
+    // Reads refused by the limiter are not written (they touch no table).
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS signal_reads (
+        minute TEXT PRIMARY KEY,
+        served INTEGER NOT NULL CHECK (served >= 0)
+      )
+    `);
     // Field observation (AGE-31, field-observe mode). Metadata only, one row
     // per delivery that passed the refusal checks; see src/linear/observe.ts.
     // Never the whole comment body, a payload value, signature, or secret.
@@ -544,9 +554,10 @@ export class RelayStore extends DurableObject<Env> {
 
   /**
    * Which sender, if any, this instance may use right now. Sending runs only
-   * in local mock mode with the synthetic mock sender, or in field-grok mode
-   * with every switch on (src/bots/grok-field.ts). field-observe and every
-   * other mode never send.
+   * in local mock mode with the synthetic mock sender, in field-grok mode
+   * with every switch on (src/bots/grok-field.ts), or as the no-network
+   * stand-in in field-muse mode with every switch on (src/bots/muse-field.ts).
+   * field-observe and every other mode never send.
    */
   private sendSetup(): { sender: DispatchSender; lookup: DispatchDeps["lookup"] } | null {
     if (this.env.RELAY_MODE === "local-mock") {
@@ -555,6 +566,15 @@ export class RelayStore extends DurableObject<Env> {
         sender: this.mockSender(),
         lookup: (id) => MOCK_INTAKE_CONFIG.requests.find((r) => r.requestId === id),
       };
+    }
+    if (this.env.RELAY_MODE === FIELD_MUSE_MODE) {
+      // AGE-33 stand-in: never calls a bot (see src/bots/muse-field.ts).
+      const muse = loadFieldMuseSetup(this.env);
+      if (muse.ok) return { sender: this.mockSender(), lookup: muse.lookup };
+      if (muse.state === "misconfigured") {
+        console.warn(`field-muse stand-in is switched on but not configured: ${muse.problems.join("; ")}`);
+      }
+      return null;
     }
     const loaded = loadFieldGrokSetup(this.env, this.grokFetch);
     if (loaded.ok) return loaded.setup;
@@ -625,7 +645,8 @@ export class RelayStore extends DurableObject<Env> {
   /**
    * The current result sequence, for GET /v1/muse/signal, behind a global
    * token bucket (SIGNAL_BURST reads, one more every SIGNAL_REFILL_MS). A
-   * refused read touches no table. Reading never changes anything.
+   * refused read touches no table. A served read changes nothing but its
+   * per-minute count in `signal_reads` (AGE-33).
    */
   async readSignal(now: number = Date.now()): Promise<SignalRead> {
     if (this.signalRefilledAt === 0) this.signalRefilledAt = now;
@@ -640,7 +661,19 @@ export class RelayStore extends DurableObject<Env> {
     }
     this.signalTokens--;
     const seq = this.sql.exec<{ seq: number }>(`SELECT seq FROM result_signal WHERE id = 1`).one().seq;
+    this.sql.exec(
+      `INSERT INTO signal_reads (minute, served) VALUES (?, 1)
+       ON CONFLICT(minute) DO UPDATE SET served = served + 1`,
+      new Date(now).toISOString().slice(0, 16),
+    );
     return { ok: true, seq };
+  }
+
+  /** Served signal reads per UTC minute (`YYYY-MM-DDTHH:MM`), oldest first. */
+  async signalReadCounts(): Promise<{ minute: string; served: number }[]> {
+    return this.sql
+      .exec<{ minute: string; served: number }>(`SELECT minute, served FROM signal_reads ORDER BY minute`)
+      .toArray();
   }
 
   private defaultDeps(): DispatchDeps {
@@ -806,12 +839,13 @@ export class RelayStore extends DurableObject<Env> {
         outcome = { kind: "unknown", reason: err instanceof SendTimeoutError ? "send_timeout" : "send_failed" };
       }
       this.finishSend(ref, outcome, deps.now());
-      if (this.env.RELAY_MODE === FIELD_GROK_MODE) {
+      if (this.env.RELAY_MODE === FIELD_GROK_MODE || this.env.RELAY_MODE === FIELD_MUSE_MODE) {
         // One line per send for Workers Logs: references and the outcome
-        // only, never the URL, the key or comment text.
+        // only, never the URL, the key or comment text. field-muse sends
+        // nothing over the network (stand-in), so its line says so.
         console.log(
           JSON.stringify({
-            event: "grok_send",
+            event: this.env.RELAY_MODE === FIELD_MUSE_MODE ? "standin_send" : "grok_send",
             request_id: ref.requestId,
             attempt_id: ref.attemptId,
             outcome: outcome.kind,

@@ -92,9 +92,11 @@ The Grok adapter sends only the v1 `review_request` references (request, issue, 
 
 ### Field-observe test environment
 
-`wrangler.jsonc` has two deployable environments. `test` has `RELAY_MODE=field-observe` and `RELAY_DISPATCH=off`. It checks real Linear deliveries against a scope and signing secret kept in Workers Secrets, answers 503 if either is missing or invalid, keeps the mock routes and the Muse sequence at 404, sends nothing, and records metadata per delivery. It never stores a whole comment; for the registered request comment on the approved issue that differs from the registration, it keeps up to 7 code points of the expected and received text around the first difference. Signed, in-scope deliveries refused as stale get a record of IDs and times only. The top level stays the local mock with no public address. Details: [docs/field-observe.md](docs/field-observe.md).
+`wrangler.jsonc` has three deployable environments. `test` has `RELAY_MODE=field-observe` and `RELAY_DISPATCH=off`. It checks real Linear deliveries against a scope and signing secret kept in Workers Secrets, answers 503 if either is missing or invalid, keeps the mock routes and the Muse sequence at 404, sends nothing, and records metadata per delivery. It never stores a whole comment; for the registered request comment on the approved issue that differs from the registration, it keeps up to 7 code points of the expected and received text around the first difference. Signed, in-scope deliveries refused as stale get a record of IDs and times only. The top level stays the local mock with no public address. Details: [docs/field-observe.md](docs/field-observe.md).
 
 The second, `grok`, runs `RELAY_MODE=field-grok` for the Grok-only send test: the same intake, plus one call to Grok Bot's routine webhook per approved request, never repeated. It sends only when `RELAY_DISPATCH` is `grok` (it is `off` in the config) and the intake scope and the Grok URL and key Secrets are all valid; the Muse sequence stays 404. Details, stop order and Grok-side setup: [docs/grok-dispatch.md](docs/grok-dispatch.md).
+
+The third, `muse`, runs `RELAY_MODE=field-muse` for the Muse-only test: the same intake, plus `GET /v1/muse/signal`, and no bot call. Its send step is at most a no-network stand-in (on only when `RELAY_DISPATCH` is `standin` and the intake Secrets are valid), so one approved result can raise the sequence once. Served signal reads are counted per minute. The rules for Muse's hook and ledger, as a tested reference model, and the real-test steps: [docs/muse-hook.md](docs/muse-hook.md).
 
 ### Offline runs
 
@@ -113,7 +115,7 @@ After `npm ci`, the mock needs no network access. Running `wrangler dev` directl
 | Path | Purpose |
 | --- | --- |
 | `src/index.ts` | Worker routes: `/health`, `/v1/linear/events`, `/v1/muse/signal`, `/mock/events`, `/mock/notify` |
-| `src/bots/` | Bot connections by target label, the Grok Bot adapter, and its synthetic mock connection |
+| `src/bots/` | Bot connections by target label, the Grok Bot adapter and its synthetic mock connection, the field-muse switches, and the reference model of Muse's hook and run (`muse-hook.ts`, `muse-run.ts`, not run by the Worker) |
 | `src/muse-signal.ts` | `GET /v1/muse/signal`: the public sequence (`v`, `seq` only) |
 | `src/relay-store.ts` | `RelayStore` Durable Object: SQLite `events` table, the intake's requests, dispatch reservations and receipts, the send step (alarm, send right, attempts), results and the result sequence |
 | `src/dispatch.ts` | Bot-independent send types: the reference passed to a sender, send outcomes, request states |
@@ -169,9 +171,11 @@ Grok 어댑터는 v1 `review_request`의 요청·이슈·원댓글·루트·만�
 
 ### 관측 전용 시험 환경
 
-`wrangler.jsonc`에서 배포할 수 있는 환경은 두 개입니다. `test`는 `RELAY_MODE=field-observe`, `RELAY_DISPATCH=off`입니다. 실제 Linear 전달을 Workers Secret의 범위와 서명 비밀값으로 검증하고, 둘 중 하나라도 없거나 잘못되면 503으로 거절합니다. 모의 경로와 Muse 순번은 404로 두고, 아무것도 발송하지 않으며, 전달마다 메타데이터를 기록합니다. 댓글 본문 전체는 저장하지 않습니다. 다만 승인된 이슈의 등록 요청 댓글이 등록 내용과 다르면 첫 차이 위치 앞뒤로 기대값과 실제값을 각각 최대 7개 코드 포인트씩 남깁니다. 서명은 맞지만 시각이 지나 거절된 범위 내 전달은 ID와 시각만 기록합니다. 최상위 설정은 공개 주소가 없는 로컬 모의 환경으로 유지합니다. 자세한 내용은 [docs/field-observe.md](docs/field-observe.md)에 있습니다.
+`wrangler.jsonc`에서 배포할 수 있는 환경은 세 개입니다. `test`는 `RELAY_MODE=field-observe`, `RELAY_DISPATCH=off`입니다. 실제 Linear 전달을 Workers Secret의 범위와 서명 비밀값으로 검증하고, 둘 중 하나라도 없거나 잘못되면 503으로 거절합니다. 모의 경로와 Muse 순번은 404로 두고, 아무것도 발송하지 않으며, 전달마다 메타데이터를 기록합니다. 댓글 본문 전체는 저장하지 않습니다. 다만 승인된 이슈의 등록 요청 댓글이 등록 내용과 다르면 첫 차이 위치 앞뒤로 기대값과 실제값을 각각 최대 7개 코드 포인트씩 남깁니다. 서명은 맞지만 시각이 지나 거절된 범위 내 전달은 ID와 시각만 기록합니다. 최상위 설정은 공개 주소가 없는 로컬 모의 환경으로 유지합니다. 자세한 내용은 [docs/field-observe.md](docs/field-observe.md)에 있습니다.
 
 두 번째 환경 `grok`은 Grok 단독 발송 시험용 `RELAY_MODE=field-grok`입니다. 수신 검사는 같고, 승인된 요청마다 Grok Bot 루틴 Webhook을 한 번만 호출하며 다시 보내지 않습니다. `RELAY_DISPATCH`가 `grok`이고(설정값은 `off`) 수신 범위와 Grok URL·키 Secret이 모두 유효할 때만 발송합니다. Muse 순번은 404로 둡니다. 자세한 내용과 중지 순서, Grok 쪽 설정은 [docs/grok-dispatch.md](docs/grok-dispatch.md)에 있습니다.
+
+세 번째 환경 `muse`는 Muse 단독 시험용 `RELAY_MODE=field-muse`입니다. 수신 검사는 같고 `GET /v1/muse/signal`을 제공하며 봇은 호출하지 않습니다. 발송 단계는 네트워크를 쓰지 않는 대체 발송뿐이고, `RELAY_DISPATCH`가 `standin`이고 수신 Secret이 유효할 때만 켜져 승인된 결과 한 건으로 순번을 한 번 올릴 수 있습니다. 순번 조회는 분 단위로 따로 집계합니다. Muse Hook과 장부 규칙의 참조 모델과 실제 시험 절차는 [docs/muse-hook.md](docs/muse-hook.md)에 있습니다.
 
 ### 오프라인 실행
 
