@@ -3,6 +3,7 @@ import type { MockEventInput } from "./relay-store";
 import { handleLinearEvent, type IntakeStore } from "./linear/intake";
 import { MOCK_INTAKE_CONFIG } from "./linear/mock-fixture";
 import { FIELD_GROK_MODE } from "./bots/grok-field";
+import { FIELD_MUSE_MODE } from "./bots/muse-field";
 import { loadFieldIntakeConfig } from "./linear/field-config";
 import { handleMuseSignal, MUSE_SIGNAL_PATH } from "./muse-signal";
 
@@ -23,7 +24,14 @@ const FIELD_OBSERVE_MODE = "field-observe";
  * RELAY_DISPATCH is `grok` and the Grok Secrets are valid (see
  * src/bots/grok-field.ts). Mock routes and the Muse sequence stay 404.
  */
-const FIELD_MODES = new Set([FIELD_OBSERVE_MODE, FIELD_GROK_MODE]);
+/**
+ * AGE-33 Muse-only test: the same intake and observation, plus the public
+ * Muse sequence. No bot is called; the send step is at most a no-network
+ * stand-in (see src/bots/muse-field.ts).
+ */
+const FIELD_MODES = new Set([FIELD_OBSERVE_MODE, FIELD_GROK_MODE, FIELD_MUSE_MODE]);
+/** Modes where GET /v1/muse/signal answers. Everywhere else it is 404. */
+const SIGNAL_MODES = new Set([LOCAL_MOCK_MODE, FIELD_MUSE_MODE]);
 const MOCK_ROUTES = new Set(["/mock/events", "/mock/notify"]);
 const LINEAR_EVENTS_PATH = "/v1/linear/events";
 
@@ -95,10 +103,11 @@ export default {
       return json({ error: "not_found" }, 404);
     }
 
-    // Muse's public sequence. Like the intake, it exists only in local mock
-    // mode until a deployment is approved; in any other mode it is 404.
+    // Muse's public sequence. It exists only in local mock mode and in the
+    // field-muse test mode (AGE-33); in any other mode it is 404 and opens
+    // no store.
     if (url.pathname === MUSE_SIGNAL_PATH) {
-      if (env.RELAY_MODE !== LOCAL_MOCK_MODE) return json({ error: "not_found" }, 404);
+      if (!SIGNAL_MODES.has(env.RELAY_MODE)) return json({ error: "not_found" }, 404);
       return handleMuseSignal(request, { readSignal: (now) => getStore(env).readSignal(now) }, Date.now);
     }
 

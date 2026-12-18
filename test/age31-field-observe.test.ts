@@ -435,8 +435,9 @@ describe("wrangler.jsonc", () => {
   });
 
   it("keeps the deployable environment test in field-observe with sending off", () => {
-    // AGE-32 added env.grok (checked in test/age32-grok-dispatch.test.ts).
-    expect(Object.keys(config.env)).toEqual(["test", "grok"]);
+    // AGE-32 added env.grok (checked in test/age32-grok-dispatch.test.ts),
+    // AGE-33 env.muse (checked in test/age33-muse-hook.test.ts).
+    expect(Object.keys(config.env)).toEqual(["test", "grok", "muse"]);
     const t = config.env.test;
     expect(t.vars).toEqual({ RELAY_MODE: "field-observe", RELAY_DISPATCH: "off" });
     expect(t.workers_dev).toBe(true);

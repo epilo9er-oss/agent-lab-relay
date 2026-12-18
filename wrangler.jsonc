@@ -63,6 +63,25 @@
         "bindings": [{ "name": "RELAY_STORE", "class_name": "RelayStore" }]
       },
       "observability": { "enabled": true, "head_sampling_rate": 1 }
+    },
+    // AGE-33 Muse-only test. `npx wrangler deploy --env muse` deploys the
+    // Worker `agent-lab-relay-muse` with its own, empty Durable Object
+    // storage. It serves GET /v1/muse/signal and calls no bot. The send step
+    // is a no-network stand-in that turns on only when RELAY_DISPATCH is
+    // "standin" AND the Secrets LINEAR_WEBHOOK_SECRET and RELAY_INTAKE_SCOPE
+    // are valid; switching it on is a separate approved deploy step
+    // (`--var RELAY_DISPATCH:standin`). See docs/muse-hook.md.
+    "muse": {
+      "workers_dev": true,
+      "preview_urls": false,
+      "vars": {
+        "RELAY_MODE": "field-muse",
+        "RELAY_DISPATCH": "off"
+      },
+      "durable_objects": {
+        "bindings": [{ "name": "RELAY_STORE", "class_name": "RelayStore" }]
+      },
+      "observability": { "enabled": true, "head_sampling_rate": 1 }
     }
   }
 }
