@@ -127,7 +127,7 @@ export function shouldPoll(state: HookState, now: number): boolean {
 }
 
 export type HookDecision =
-  | { action: "quiet"; reason: "baseline" | "no_change" | "in_flight" | "already_attempted" | "retry_later" | "read_failed" }
+  | { action: "quiet"; reason: "baseline" | "no_change" | "in_flight" | "already_attempted" | "retry_later" | "read_failed" | "halted" }
   | { action: "wake"; seq: number; attempt: number }
   | { action: "halt"; reason: "sequence_decreased" | "baseline_with_open_entries" | "state_invalid" };
 
@@ -136,6 +136,9 @@ export type HookDecision =
  * waking Muse) and what to do. Never reads Linear, never runs AI.
  */
 export function hookStep(state: HookState, reading: SignalReading, ledger: LedgerView, now: number): { state: HookState; decision: HookDecision } {
+  // F4: a halted hook stays halted, with its state untouched, even if a read
+  // reaches this step without shouldPoll.
+  if (state.halted !== null) return { state, decision: { action: "quiet", reason: "halted" } };
   if (reading.kind === "retry") {
     const retryAt = reading.retryAfterMs === null ? null : now + reading.retryAfterMs;
     return { state: { ...state, retryAt }, decision: { action: "quiet", reason: "retry_later" } };

@@ -65,7 +65,7 @@ The hook reads, but never writes, three values from the ledger: `processed`, the
 
 | Situation | Hook does |
 | --- | --- |
-| `halted` set, or before `retryAt` | No request |
+| `halted` set, or before `retryAt` | No request. A `halted` hook also never wakes if a read reaches the step some other way: state and reason stay as they were (`halted`) |
 | 200 with exactly `{"v":1,"seq":N}` | Good read (below) |
 | 200 with any other body (an extra field such as `pending`, another `v`, a bad number) | Keeps everything, ends quietly |
 | 429 or 503 | Keeps `seen` and the rest; sets `retryAt` from Retry-After (seconds or HTTP date, at most 1 h); no Retry-After: next tick |
@@ -94,19 +94,22 @@ Ledger, written by the Muse run only:
 | entry `status` | `awaiting_result`, `report_pending`, `reported`, `stopped` |
 | entry `resultCommentId`, `confirmReplyId` | The one valid result, Muse's confirmation reply |
 | entry `report` | Report evidence (time, message reference), saved separately |
-| entry `note` | Why stopped, or `report_failed` |
+| entry `note` | Why stopped (`expired`, `duplicate_results`, `confirmation_mismatch`, `confirm_write_unknown`, `result_changed`), or the report state: `report_in_progress` (call started, arrival unknown), `report_failed`, `no_conversation_ref`. A `report_pending` entry with no note was never reported |
 
 One run, after a wake for sequence N:
 
 1. If the wake is not for the hook's current, unfinished attempt: stop, read nothing (`stale_wake`).
 2. If Linear asked to wait and the time has not passed: finish the attempt (`linear_wait`), read nothing, `processed` unchanged.
 3. For each `awaiting_result` entry: expired -> `stopped`. Otherwise read the replies under its request comment once. Valid results are replies under that comment with the result header and fields for this request ID and comment, status `완료`, non-empty text, written after the request.
-   - none: leave it open for a later sequence.
+   - none: leave it open.
    - two or more: `stopped` (`duplicate_results`), no reply, no report.
-   - exactly one: look for an existing `PM 확인` reply for this request under the same comment. Use its ID if there is one; otherwise write one. If the write's answer is lost, read again before anything else and never write twice. **Checkpoint 1:** save the reply ID and `report_pending`.
-4. **Checkpoint 2:** `processed = N`, attempt finished.
-5. For each entry from step 3: report once to its `conversationRef`. **Checkpoint 3:** save `reported` with the report evidence. A failed report keeps `report_pending` with `report_failed` and is never resent automatically; a person checks the first conversation and resumes it (first test: manual).
-6. A Linear failure, including 429 and 503, ends the run at once: nothing written, `processed` unchanged, Retry-After kept in `linearRetryAt`.
+   - exactly one: look for an existing `PM 확인` reply. It is reused only when all four match: its parent is the request comment, its header request ID, its `요청 ID:` line, and its `결과 댓글 ID:` line equal this request and this result. A reply that names this request in its header but differs in any of them, or lacks a line, stops the entry (`confirmation_mismatch`): no new write, no report. With no such reply, write one (`요청 ID:` and `결과 댓글 ID:` lines included). If the write fails other than with 429, the entry is first saved as `stopped` (`confirm_write_unknown`), then the thread is read again with the same four checks; only a full match brings it back. It is never written twice. **Checkpoint 1:** save the reply ID and `report_pending`.
+4. Also for each `report_pending` entry with no note (a run cut off after checkpoint 1): read the thread again; if it still has exactly the one saved result, report it in step 6, else stop it (`duplicate_results`, `result_changed`). The saved reply is kept, never written again.
+5. If no entry was handled in steps 3 and 4 and at least one is still waiting for a result (the sequence rose but Linear does not show the result yet): finish the attempt as `no_result_yet` and stop. `processed` does not move, so `seen > processed` stays and the hook does not wake the same sequence again (a second try is AGE-34 or manual). Otherwise **checkpoint 2:** `processed = N`, attempt finished.
+6. For each entry from steps 3 and 4: if `conversationRef` is missing or blank, nothing is sent anywhere and the entry stays `report_pending` with `no_conversation_ref`. Otherwise save `report_in_progress`, report once to `conversationRef`, then **checkpoint 3:** save `reported` with the report evidence. A failed report keeps `report_pending` with `report_failed`. An entry left at `report_in_progress` (the evidence save was lost) or `report_failed` is never resent automatically; a person checks the first conversation and resumes it (first test: manual).
+7. A Linear failure, including 429 and 503, ends the run at once: `processed` unchanged, Retry-After kept in `linearRetryAt`.
+
+Not covered: two runs for the same wake at the same time. The model assumes Muse runs one at a time; whether Muse's platform guarantees that is to be checked before the real test (F6).
 
 Muse's confirmation reply reaches the relay as a webhook. It is recorded (`ignored`, `confirmation_reply`, with request and comment IDs) and never changes the sequence, so Muse does not wake itself.
 
@@ -117,6 +120,7 @@ Muse's confirmation reply reaches the relay as a webhook. It is recorded (`ignor
 | A | `env.muse` config; stand-in switches; signal served in field-muse and 404 in the other field modes; field-muse end to end (request, stand-in send with no network call, result, sequence 0 -> 1, Muse reply recorded, sequence stays 1); stand-in off keeps the sequence; served reads counted per minute, 429s not |
 | B | Signal answer parsing, Retry-After, every hook rule above |
 | C | Run order and checkpoints, no second reply or report, two results, invalid results, expiry, Linear 429/503, report failure |
+| E | Review fixes, each reproducing its failing condition: F1 no visible result (processed stays, no second wake, also in the stage 3 timeline), F2 four-ID check on existing and re-read confirmations, lost write answers, F3 a run cut off after checkpoint 1 and a report whose arrival is unknown, F4 a halted hook given a higher sequence, F5 missing or blank conversation reference |
 | D | The stage 3 timeline against the real relay store with a simulated clock (below), a restart, a run that dies (no second wake, AGE-34), another client using up the limiter |
 
 Stage 3 timeline in part D (local mock relay, recording sender):

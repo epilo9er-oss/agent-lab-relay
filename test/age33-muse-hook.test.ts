@@ -25,6 +25,7 @@ import {
 } from "../src/bots/muse-run";
 import worker from "../src/index";
 import { renderRequestComment, type RegisteredRequest } from "../src/linear/config";
+import { parseConfirmationComment } from "../src/linear/confirmation";
 import { handleLinearEvent } from "../src/linear/intake";
 import { MOCK_INTAKE_CONFIG, MOCK_ISSUE_ID } from "../src/linear/mock-fixture";
 import { signLinearBody } from "../src/linear/signature";
@@ -506,6 +507,9 @@ class Muse {
   checkpoints: MuseLedger[] = [];
   reports: { conversationRef: string; text: string }[] = [];
   failReport = false;
+  /** 1-based number of the saveLedger call to fail (nothing saved), or null. */
+  failSaveAt: number | null = null;
+  saves = 0;
   constructor(
     readonly linear: MockLinear,
     readonly clock: () => number,
@@ -527,6 +531,7 @@ class Muse {
       loadHook: async () => this.hook,
       loadLedger: async () => this.ledger,
       saveLedger: async (l) => {
+        if (++this.saves === this.failSaveAt) throw new Error("ledger save failed");
         this.ledger = l;
         this.checkpoints.push(JSON.parse(JSON.stringify(l)) as MuseLedger);
       },
@@ -561,15 +566,17 @@ describe("C1. one valid result: one reply, processed, one report, in that order"
     expect(muse.reports).toHaveLength(1);
     expect(muse.reports[0]!.conversationRef).toBe(CONVERSATION);
 
-    const [c1, c2, c3] = muse.checkpoints;
-    expect(muse.checkpoints).toHaveLength(3);
+    const [c1, c2, c3, c4] = muse.checkpoints;
+    expect(muse.checkpoints).toHaveLength(4);
     expect(c1!.processed).toBe(7);
     expect(c1!.entries[0]).toMatchObject({ status: "report_pending", resultCommentId: resultId, report: null });
     expect(c1!.entries[0]!.confirmReplyId).not.toBeNull();
     expect(c2!.processed).toBe(8);
     expect(c2!.finished).toMatchObject({ seq: 8, n: 1, outcome: "processed" });
     expect(c2!.entries[0]!.status).toBe("report_pending");
-    expect(c3!.entries[0]).toMatchObject({ status: "reported", report: { at: T0, messageRef: "msg-1" } });
+    // The report call is marked as started before it is made (F3), then the evidence is saved.
+    expect(c3!.entries[0]).toMatchObject({ status: "report_pending", note: "report_in_progress", report: null });
+    expect(c4!.entries[0]).toMatchObject({ status: "reported", note: null, report: { at: T0, messageRef: "msg-1" } });
 
     // The reply is a PM confirmation, never a result header.
     const reply = linear.replies.find((r) => r.id === c1!.entries[0]!.confirmReplyId)!;
@@ -591,8 +598,10 @@ describe("C1. one valid result: one reply, processed, one report, in that order"
 describe("C2. no duplicate reply or report", () => {
   it("an existing confirmation reply for the request is recorded, not written again", async () => {
     const { muse, linear } = museWith([entry()]);
-    linear.add(resultBody("R-0033-0001", ROOT));
-    const existing = linear.add("[Muse | 공동 COO · PM | PM 확인 · 요청 R-0033-0001]\n이전 실행");
+    const resultId = linear.add(resultBody("R-0033-0001", ROOT));
+    const existing = linear.add(
+      ["[Muse | 공동 COO · PM | PM 확인 · 요청 R-0033-0001]", "요청 ID: R-0033-0001", `결과 댓글 ID: ${resultId}`, "이전 실행"].join("\n"),
+    );
     const out = await runMuse(8, muse.deps());
     expect(out).toMatchObject({ outcome: "processed", replied: [], reported: ["R-0033-0001"] });
     expect(linear.writes).toBe(0);
@@ -626,9 +635,10 @@ describe("C2. no duplicate reply or report", () => {
     linear.add(resultBody("R-0033-0001", "00000000-0000-4000-8000-0000000033ff"));
     linear.add(resultBody("R-0033-0001", ROOT), "00000000-0000-4000-8000-0000000033fe");
     const out = await runMuse(8, muse.deps());
-    expect(out).toEqual({ outcome: "processed", replied: [], reported: [], reportFailed: [], stopped: [] });
+    // No valid result: processed stays (F1).
+    expect(out).toEqual({ outcome: "no_result_yet" });
     expect(muse.ledger.entries[0]!.status).toBe("awaiting_result");
-    expect(muse.ledger.processed).toBe(8);
+    expect(muse.ledger.processed).toBe(7);
   });
 
   it("reported and stopped entries are not touched by a later wake", async () => {
@@ -949,5 +959,209 @@ describe("D2. stage 3 variants", () => {
     sim.now += MIN;
     await sim.ticksFor(2);
     expect(sim.counters()).toMatchObject({ wakes: 1, linearWrites: 1, reports: 1 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E. Review fixes F1-F5 (each test reproduces the failing condition)
+// ---------------------------------------------------------------------------
+
+const confirmation = (lines: { header?: string; requestId?: string | null; resultId?: string | null }, resultId: string) =>
+  [
+    lines.header ?? "[Muse | 공동 COO · PM | PM 확인 · 요청 R-0033-0001]",
+    ...(lines.requestId === null ? [] : [`요청 ID: ${lines.requestId ?? "R-0033-0001"}`]),
+    ...(lines.resultId === null ? [] : [`결과 댓글 ID: ${lines.resultId ?? resultId}`]),
+    "확인: synthetic",
+  ].join("\n");
+
+describe("E1 (F1). no valid result yet: processed stays, no second wake", () => {
+  it("leaves processed and the entry as they were and records no_result_yet", async () => {
+    const { muse, linear } = museWith([entry()]);
+    const out = await runMuse(8, muse.deps());
+    expect(out).toEqual({ outcome: "no_result_yet" });
+    expect(muse.ledger).toMatchObject({ processed: 7, finished: { seq: 8, n: 1, outcome: "no_result_yet" } });
+    expect(muse.ledger.entries[0]!.status).toBe("awaiting_result");
+    expect([linear.reads, linear.writes, muse.reports.length]).toEqual([1, 0, 0]);
+    // The hook keeps seen > processed and does not wake the same sequence again.
+    const step = hookStep(muse.hook, ok(8), ledgerView(muse.ledger), T0 + MIN);
+    expect(step.decision).toEqual({ action: "quiet", reason: "already_attempted" });
+    expect(step.state.seen).toBe(8);
+  });
+
+  it("stage 3 with a late Linear read: 1 wake, 1 read, then 0 more for 10 minutes; seen 1 > processed", async () => {
+    const { stub } = isolated("late");
+    const sim = new Stage3(stub);
+    await sim.tick();
+    sim.now += MIN;
+    const rootId = await sim.userRequest();
+    sim.now += 10_000;
+    // The relay has the result (sequence 0 -> 1) but Muse's Linear read does not show it yet.
+    const body = resultBody(REQ.requestId, rootId);
+    expect(await sim.deliver({ id: newId(), parentId: rootId, body }, sim.now)).toEqual({ outcome: "result_confirmed" });
+    await sim.ticksFor(5);
+    expect(sim.counters()).toMatchObject({ wakes: 1, linearReads: 1, linearWrites: 0, reports: 0 });
+    sim.linear.add(body, rootId); // now visible, but nothing wakes Muse for it in this scope
+    await sim.ticksFor(10);
+    expect(sim.counters()).toMatchObject({ wakes: 1, linearReads: 1, linearWrites: 0, reports: 0 });
+    expect(sim.muse.hook.seen).toBe(1);
+    expect(sim.muse.ledger.processed).toBeNull();
+    expect(sim.muse.ledger.finished).toMatchObject({ seq: 1, outcome: "no_result_yet" });
+  });
+
+  it("a result for one entry still moves processed when another entry has none yet", async () => {
+    const { muse, linear } = museWith([entry(), entry({ requestId: "R-0033-0002", rootCommentId: "00000000-0000-4000-8000-000000003302" })]);
+    linear.add(resultBody("R-0033-0001", ROOT));
+    expect(await runMuse(8, muse.deps())).toMatchObject({ outcome: "processed", reported: ["R-0033-0001"] });
+    expect(muse.ledger.processed).toBe(8);
+    expect(muse.ledger.entries[1]!.status).toBe("awaiting_result");
+  });
+});
+
+describe("E2 (F2). an existing confirmation is reused only when all four IDs match", () => {
+  it("parses the confirmation body", () => {
+    const rid = "00000000-0000-4000-8000-00000000r001".replace("r", "e");
+    expect(parseConfirmationComment(confirmation({}, rid))).toEqual({ headerRequestId: "R-0033-0001", requestId: "R-0033-0001", resultCommentId: rid });
+    expect(parseConfirmationComment(confirmation({ requestId: null }, rid))).toBeNull();
+    expect(parseConfirmationComment(confirmation({ resultId: null }, rid))).toBeNull();
+    expect(parseConfirmationComment("[Grok Bot | 공동 COO | 검토 결과 · 요청 R-0033-0001]")).toBeNull();
+  });
+
+  it.each([
+    ["body request ID differs", { requestId: "R-0033-0009" }],
+    ["body request ID missing", { requestId: null }],
+    ["result ID differs", { resultId: "00000000-0000-4000-8000-0000000033ee" }],
+    ["result ID missing", { resultId: null }],
+  ])("%s: not reused, no new write, entry stopped, no report", async (_label, lines) => {
+    const { muse, linear } = museWith([entry()]);
+    const resultId = linear.add(resultBody("R-0033-0001", ROOT));
+    linear.add(confirmation(lines, resultId));
+    const out = await runMuse(8, muse.deps());
+    expect(out).toMatchObject({ outcome: "processed", replied: [], reported: [], stopped: ["R-0033-0001"] });
+    expect([linear.writes, muse.reports.length]).toEqual([0, 0]);
+    expect(muse.ledger.entries[0]).toMatchObject({ status: "stopped", note: "confirmation_mismatch", confirmReplyId: null });
+  });
+
+  it("a confirmation under another parent is not in this thread and is ignored", async () => {
+    const { muse, linear } = museWith([entry()]);
+    const resultId = linear.add(resultBody("R-0033-0001", ROOT));
+    linear.add(confirmation({}, resultId), "00000000-0000-4000-8000-0000000033fd");
+    await runMuse(8, muse.deps());
+    expect(linear.writes).toBe(1);
+    expect(muse.ledger.entries[0]!.status).toBe("reported");
+  });
+
+  it("a fully matching confirmation is reused", async () => {
+    const { muse, linear } = museWith([entry()]);
+    const resultId = linear.add(resultBody("R-0033-0001", ROOT));
+    const existing = linear.add(confirmation({}, resultId));
+    await runMuse(8, muse.deps());
+    expect(linear.writes).toBe(0);
+    expect(muse.ledger.entries[0]).toMatchObject({ status: "reported", confirmReplyId: existing, resultCommentId: resultId });
+  });
+
+  it("lost write answer and the reply is not visible on the re-read: never written twice, entry stopped", async () => {
+    const { muse, linear } = museWith([entry()]);
+    linear.add(resultBody("R-0033-0001", ROOT));
+    const port = linear.port();
+    const deps = muse.deps();
+    deps.linear = { listReplies: port.listReplies, postReply: async () => { linear.writes++; throw new Error("connection reset"); } };
+    const out = await runMuse(8, deps);
+    expect(out).toMatchObject({ outcome: "processed", replied: [], reported: [], stopped: ["R-0033-0001"] });
+    expect(muse.ledger.entries[0]).toMatchObject({ status: "stopped", note: "confirm_write_unknown" });
+    expect([linear.writes, muse.reports.length]).toEqual([1, 0]);
+  });
+
+  it("lost write answer and the re-read fails: the entry stays stopped, so a later wake does not write again", async () => {
+    const { muse, linear } = museWith([entry()]);
+    linear.add(resultBody("R-0033-0001", ROOT));
+    const port = linear.port();
+    const deps = muse.deps();
+    let reads = 0;
+    deps.linear = {
+      listReplies: async (i, r) => {
+        if (++reads === 2) throw new LinearUnavailableError(503);
+        return port.listReplies(i, r);
+      },
+      postReply: async () => { linear.writes++; throw new Error("connection reset"); },
+    };
+    expect(await runMuse(8, deps)).toEqual({ outcome: "linear_unavailable", status: 503 });
+    expect(muse.ledger.entries[0]).toMatchObject({ status: "stopped", note: "confirm_write_unknown" });
+    muse.hook = hook({ seen: 9, baseline: 7, attempt: { seq: 9, n: 1, startedAt: T0 } });
+    await runMuse(9, muse.deps());
+    expect([linear.writes, muse.reports.length]).toEqual([1, 0]);
+  });
+});
+
+describe("E3 (F3). a run cut off after checkpoint 1 does not lose the report", () => {
+  it("checkpoint 2 fails: the rerun keeps the reply, reports once, then finishes", async () => {
+    const { muse, linear } = museWith([entry()]);
+    linear.add(resultBody("R-0033-0001", ROOT));
+    muse.failSaveAt = 2; // checkpoint 1 saved, checkpoint 2 lost
+    await expect(runMuse(8, muse.deps())).rejects.toThrow("ledger save failed");
+    expect(muse.ledger).toMatchObject({ processed: 7, finished: null });
+    const replyId = muse.ledger.entries[0]!.confirmReplyId;
+    expect(muse.ledger.entries[0]).toMatchObject({ status: "report_pending", note: null, report: null });
+
+    muse.failSaveAt = null;
+    const out = await runMuse(8, muse.deps());
+    expect(out).toMatchObject({ outcome: "processed", replied: [], reported: ["R-0033-0001"] });
+    expect([linear.writes, muse.reports.length]).toEqual([1, 1]);
+    expect(muse.ledger.entries[0]).toMatchObject({ status: "reported", confirmReplyId: replyId });
+    expect(muse.ledger.processed).toBe(8);
+  });
+
+  it("a report that may have been sent (report_in_progress) is never sent again", async () => {
+    const { muse, linear } = museWith([entry()]);
+    linear.add(resultBody("R-0033-0001", ROOT));
+    muse.failSaveAt = 4; // c1, c2, report marked started, then the evidence save is lost
+    await expect(runMuse(8, muse.deps())).rejects.toThrow("ledger save failed");
+    expect(muse.reports).toHaveLength(1);
+    expect(muse.ledger.entries[0]).toMatchObject({ status: "report_pending", note: "report_in_progress", report: null });
+    muse.failSaveAt = null;
+    muse.hook = hook({ seen: 9, baseline: 7, attempt: { seq: 9, n: 1, startedAt: T0 } });
+    const out = await runMuse(9, muse.deps());
+    expect(out).toMatchObject({ reported: [], replied: [] });
+    expect([linear.writes, muse.reports.length]).toEqual([1, 1]);
+    expect(muse.ledger.entries[0]!.note).toBe("report_in_progress");
+  });
+
+  it("on resume the result is checked again: if the thread now has two results, no report", async () => {
+    const { muse, linear } = museWith([entry()]);
+    linear.add(resultBody("R-0033-0001", ROOT, "first"));
+    muse.failSaveAt = 2;
+    await expect(runMuse(8, muse.deps())).rejects.toThrow();
+    linear.add(resultBody("R-0033-0001", ROOT, "second"));
+    muse.failSaveAt = null;
+    const out = await runMuse(8, muse.deps());
+    expect(out).toMatchObject({ reported: [], stopped: ["R-0033-0001"] });
+    expect(muse.reports).toHaveLength(0);
+    expect(muse.ledger.entries[0]).toMatchObject({ status: "stopped", note: "duplicate_results" });
+  });
+});
+
+describe("E4 (F4). a halted hook never wakes, even if hookStep is called directly", () => {
+  it.each([ok(99), ok(8), ok(0), { kind: "retry" as const, status: 429 as const, retryAfterMs: 1000 }])("keeps the halt for %j", (reading) => {
+    const s = hook({ seen: 8, baseline: 7, halted: "sequence_decreased", lastGoodAt: T0 - MIN });
+    const r = hookStep(s, reading, view(), T0);
+    expect(r).toEqual({ state: s, decision: { action: "quiet", reason: "halted" } });
+  });
+});
+
+describe("E5 (F5). no first-conversation reference: no report anywhere", () => {
+  it.each(["", "   ", undefined])("conversationRef %j: report not called, pending with a reason", async (ref) => {
+    const e = entry();
+    if (ref === undefined) delete (e as Partial<LedgerEntry>).conversationRef;
+    else e.conversationRef = ref;
+    const { muse, linear } = museWith([e]);
+    linear.add(resultBody("R-0033-0001", ROOT));
+    let calls = 0;
+    const deps = muse.deps();
+    const report = deps.report;
+    deps.report = async (c, t) => { calls++; return report(c, t); };
+    const out = await runMuse(8, deps);
+    expect(calls).toBe(0);
+    expect(out).toMatchObject({ outcome: "processed", replied: ["R-0033-0001"], reported: [], reportFailed: ["R-0033-0001"] });
+    expect(muse.ledger.entries[0]).toMatchObject({ status: "report_pending", note: "no_conversation_ref", report: null });
+    expect(muse.ledger.processed).toBe(8);
   });
 });

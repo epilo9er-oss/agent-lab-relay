@@ -115,6 +115,8 @@ After checking a Grok result, Muse leaves one reply in the same thread. Its firs
 | `PM 확인 · 요청 R-…` | `src/linear/confirmation.ts` | Recorded as `ignored` (`confirmation_reply`); never a result, never changes the sequence or the request |
 | Anything else | | Ignored as an ordinary reply (`not_top_level`) |
 
+The relay checks only the first line. Muse's own check before reusing an existing reply (AGE-33) also needs the `요청 ID:` and `결과 댓글 ID:` lines on lines 2 and 3 (`parseConfirmationComment`); see [muse-hook.md](muse-hook.md).
+
 The two patterns cannot both match one line, and the tests check near misses such as `검토 결과 확인 · 요청` (neither). A Muse reply that reused the result header would be counted as a second valid result and stop the request (`duplicate_result_held`); a test shows this, which is why the work types must stay apart.
 
 ## Not covered here
