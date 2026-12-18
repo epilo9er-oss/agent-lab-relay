@@ -2,7 +2,14 @@ import { renderRequestComment, type IntakeConfig, type RegisteredRequest } from 
 import { readBodyWithLimit } from "./body";
 import { optionalIsoTime, type RelayCommentEvent } from "./event";
 import { confirmationRequestId, looksLikeConfirmation } from "./confirmation";
-import { describeDelivery, type DeliveryObservation, type ObservedDelivery } from "./observe";
+import {
+  describeDelivery,
+  describeStaleDelivery,
+  type DeliveryObservation,
+  type ObservedDelivery,
+  type StaleDelivery,
+  type StaleDeliveryRecord,
+} from "./observe";
 import { looksLikeResult, parseResultComment, type ParsedResult } from "./result";
 import { verifyLinearSignature } from "./signature";
 
@@ -159,6 +166,14 @@ export interface IntakeDeps {
    * failure or timeout here is swallowed. Never called for 400/401/413.
    */
   observe?: (observation: DeliveryObservation) => Promise<void>;
+  /**
+   * Field-observe mode only. Called for a delivery refused 401
+   * `stale_timestamp` after its signature was verified, when it is in the
+   * approved scope (see describeStaleDelivery). Best effort like `observe`:
+   * it cannot change the 401, and it never saves a request, reservation, or
+   * sequence, or sends anything.
+   */
+  observeStale?: (record: StaleDeliveryRecord) => Promise<void>;
 }
 
 /** Time allowed for writing one observation row. */
@@ -279,16 +294,32 @@ function parseResultHeaderRequestId(body: string): string {
 }
 
 export async function handleLinearEvent(request: Request, deps: IntakeDeps): Promise<Response> {
-  const observe = deps.observe;
-  if (!observe) return processDelivery(request, deps);
+  const { observe, observeStale } = deps;
+  if (!observe && !observeStale) return processDelivery(request, deps);
 
   const startedAt = deps.now();
-  const tap: { seen?: ObservedDelivery } = {};
-  const response = await processDelivery(request, deps, (s) => {
-    tap.seen = s;
-  });
+  const tap: { seen?: ObservedDelivery; stale?: StaleDelivery } = {};
+  const response = await processDelivery(
+    request,
+    deps,
+    (s) => {
+      tap.seen = s;
+    },
+    (s) => {
+      tap.stale = s;
+    },
+  );
+  if (tap.stale && observeStale) {
+    try {
+      const record = describeStaleDelivery(tap.stale, deps.config);
+      if (record) await withDeadline(observeStale(record), OBSERVE_TIMEOUT_MS);
+    } catch {
+      // Best effort; the answer stays 401.
+    }
+    return response;
+  }
   const seen = tap.seen;
-  if (!seen) return response;
+  if (!seen || !observe) return response;
   let outcome: string | null = null;
   let reason: string | null = null;
   try {
@@ -316,6 +347,7 @@ async function processDelivery(
   request: Request,
   deps: IntakeDeps,
   onSeen?: (seen: ObservedDelivery) => void,
+  onStale?: (stale: StaleDelivery) => void,
 ): Promise<Response> {
   if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405);
 
@@ -350,6 +382,9 @@ async function processDelivery(
   }
   const now = deps.now();
   if (Math.abs(now - webhookTimestamp) > TIMESTAMP_TOLERANCE_MS) {
+    // The signature is valid here, so only Linear (or a replay of its
+    // delivery) can reach this point.
+    onStale?.({ now, headers: request.headers, event });
     return reply({ error: "stale_timestamp" }, 401);
   }
 

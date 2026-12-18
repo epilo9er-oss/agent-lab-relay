@@ -81,6 +81,7 @@ export default {
           store,
           now: Date.now,
           observe: (observation) => getStore(env).recordObservation(observation),
+          observeStale: (record) => getStore(env).recordStaleDelivery(record),
         });
       }
       return json({ error: "not_found" }, 404);

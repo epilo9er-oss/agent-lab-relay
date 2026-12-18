@@ -45,7 +45,7 @@ Fail closed: if either Secret is missing, `RELAY_INTAKE_SCOPE` is not valid JSON
 
 ## Observation table
 
-`field_observations` in the `RelayStore` Durable Object gets one row per delivery that passed the size, signature, envelope, timestamp, and delivery-ID checks (any answer from 200 or 503 on). Deliveries answered 400, 401, or 413 are not stored; their status is in Workers Logs.
+`field_observations` in the `RelayStore` Durable Object gets one row per delivery that passed the size, signature, envelope, timestamp, and delivery-ID checks (any answer from 200 or 503 on). Deliveries answered 400, 413, or 401 for a bad signature are not stored; their status is in Workers Logs. A signed delivery refused 401 as stale is covered by the next section.
 
 | Column | Meaning |
 | -- | -- |
@@ -60,18 +60,42 @@ Fail closed: if either Secret is missing, `RELAY_INTAKE_SCOPE` is not valid JSON
 | `created_at_match` | envelope `createdAt` equals `data.createdAt` (1/0, null if either is not a string) |
 | `created_at_fraction_digits`, `data_created_at_fraction_digits` | digits after the decimal point |
 | `crlf_count` | CRLF pairs in the comment body |
-| `compared_request_id` | set when a top-level comment carries a registered request header |
-| `comment_match` | text (CRLF -> LF) equals the registered text (1/0) |
+| `compared_request_id` | set only when the comment is compared (see below) |
+| `comment_match` | text (CRLF -> LF) equals the registered text (1/0), null when not compared |
 | `first_mismatch_at` | code point index of the first difference |
-| `expected_around`, `actual_around` | up to 3 code points on each side of it, as `U+XXXX` |
+| `expected_around`, `actual_around` | each up to 7 code points: 3 before the difference, the differing one, 3 after, as `U+XXXX` |
 | `status`, `outcome`, `reason` | the answer sent to Linear |
 
-The comment body, any other payload value, the signature, and the Secrets are never stored. Writing a row is best effort (1 s limit) and never changes the answer.
+### What part of a comment is stored
 
-Read it in the Cloudflare dashboard (Durable Objects, Data Studio, object `default`) with `SELECT` only:
+The whole comment body is never stored. Part of one is, in a single case:
+
+- **Compared:** a top-level comment (no `parentId`, no `parent`) from the approved webhook and workspace, `Comment` `create`, on the issue registered for the request named in its first line, with that request active and not expired. Any other comment (another issue copying the header, a reply, another webhook or workspace, an update) is not compared, and its row has all five comparison columns null.
+- **Stored when compared and different:** up to 7 code points of the expected text and up to 7 of the received text around the first difference, as `U+XXXX`. They can be read back as those characters, so they are a fragment of the comment, not only a position. The expected text is the registered, non-sensitive request; the received fragment is at most 7 characters of what was posted.
+- **Stored when compared and equal:** the request ID and `comment_match = 1` only.
+
+No other payload value, the signature, or the Secrets are stored. Writing a row is best effort (1 s limit) and never changes the answer.
+
+## Stale deliveries (401)
+
+`field_stale_deliveries` gets one row when a delivery's signature is valid, it is in the approved scope (approved webhook and workspace, `Comment` `create`, an allowed issue), and it is refused `401 stale_timestamp` because `webhookTimestamp` is more than 60 s from the relay clock. It lets a Linear retry that keeps the first timestamp be matched with its first delivery.
+
+| Column | Meaning |
+| -- | -- |
+| `delivery_id`, `received_at` | `Linear-Delivery` header, relay clock |
+| `linear_timestamp`, `webhook_timestamp` | header and body timestamps |
+| `header_lag_ms`, `body_lag_ms` | relay clock minus each |
+| `comment_id` | `data.id` |
+
+Nothing else is kept: no body, code point, signature, or Secret. A bad signature, 400, 413, or an out-of-scope delivery gets no row. The answer stays 401, and the row never saves a request, reservation, or sequence or sends anything. Writing it is best effort (1 s limit).
+
+## Reading the tables
+
+Read them in the Cloudflare dashboard (Durable Objects, Data Studio, object `default`) with `SELECT` only:
 
 ```sql
 SELECT * FROM field_observations ORDER BY seq;
+SELECT * FROM field_stale_deliveries ORDER BY seq;
 SELECT * FROM intake_receipts ORDER BY seq;
 SELECT request_id, status FROM intake_requests;
 SELECT COUNT(*) FROM dispatch_attempts;  -- expected 0

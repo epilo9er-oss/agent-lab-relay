@@ -20,7 +20,7 @@ import type {
   ResultSubmission,
 } from "./linear/intake";
 import { MOCK_INTAKE_CONFIG } from "./linear/mock-fixture";
-import type { DeliveryObservation } from "./linear/observe";
+import type { DeliveryObservation, StaleDeliveryRecord } from "./linear/observe";
 import { RESULT_COMPLETE } from "./linear/result";
 
 /**
@@ -241,7 +241,9 @@ export class RelayStore extends DurableObject<Env> {
     this.sql.exec(`INSERT INTO result_signal (id, seq) VALUES (1, 0) ON CONFLICT(id) DO NOTHING`);
     // Field observation (AGE-31, field-observe mode). Metadata only, one row
     // per delivery that passed the refusal checks; see src/linear/observe.ts.
-    // No comment body, payload value, signature, or secret is stored.
+    // Never the whole comment body, a payload value, signature, or secret.
+    // A differing in-scope request comment keeps up to 7 code points of the
+    // expected and the received text around the first difference.
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS field_observations (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -268,6 +270,21 @@ export class RelayStore extends DurableObject<Env> {
         status INTEGER NOT NULL,
         outcome TEXT,
         reason TEXT
+      )
+    `);
+    // Field observation (AGE-31 R2): signed, in-scope deliveries refused 401
+    // stale_timestamp. IDs and times only, so a retry can be matched with
+    // its first delivery.
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS field_stale_deliveries (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        delivery_id TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        linear_timestamp INTEGER,
+        webhook_timestamp INTEGER NOT NULL,
+        header_lag_ms INTEGER,
+        body_lag_ms INTEGER NOT NULL,
+        comment_id TEXT NOT NULL
       )
     `);
     // Local mock sender only: what would have been sent. No network.
@@ -407,6 +424,27 @@ export class RelayStore extends DurableObject<Env> {
       o.outcome,
       o.reason,
     );
+  }
+
+  /** Saves one stale-timestamp record (IDs and times only). */
+  async recordStaleDelivery(r: StaleDeliveryRecord): Promise<void> {
+    this.sql.exec(
+      `INSERT INTO field_stale_deliveries
+         (delivery_id, received_at, linear_timestamp, webhook_timestamp, header_lag_ms, body_lag_ms, comment_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      r.deliveryId,
+      r.receivedAt,
+      r.linearTimestamp,
+      r.webhookTimestamp,
+      r.headerLagMs,
+      r.bodyLagMs,
+      r.commentId,
+    );
+  }
+
+  /** Raw stale-timestamp rows, oldest first, for tests and inspection. */
+  async staleDeliveryRows(): Promise<Record<string, SqlStorageValue>[]> {
+    return this.sql.exec(`SELECT * FROM field_stale_deliveries ORDER BY seq`).toArray();
   }
 
   /** Raw field observation rows, oldest first, for tests and inspection. */

@@ -452,3 +452,179 @@ describe("wrangler.jsonc", () => {
     expect(JSON.stringify(config)).not.toMatch(/LINEAR_WEBHOOK_SECRET|RELAY_INTAKE_SCOPE/);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 6. R1: comparison only for a top-level comment on the approved issue
+// ---------------------------------------------------------------------------
+
+describe("R1: a comment outside the approved scope is never compared", () => {
+  const ISSUE_B = "00000000-0000-4000-8000-0000000031a9";
+  // Same request header, different text: a comparison would keep code
+  // points of "SECRETISH" (U+0053 U+0045 U+0043 ...).
+  const differentBody = renderRequestComment(REQUEST).replace("synthetic", "SECRETISH");
+  const leaked = "U+0053 U+0045 U+0043";
+  const twoIssueScope = JSON.stringify({ ...SCOPE, allowedIssueIds: [ISSUE_ID, ISSUE_B] });
+
+  const cases: [string, Body, Body, Partial<Record<string, unknown>>, Json][] = [
+    ["issue B, not allowed", { issueId: ISSUE_B }, {}, {}, { outcome: "ignored", reason: "issue_not_allowed" }],
+    ["issue B, allowed but not the request's issue", { issueId: ISSUE_B }, {}, { RELAY_INTAKE_SCOPE: twoIssueScope }, { outcome: "held", reason: "issue_mismatch" }],
+    ["a reply on issue A", { parentId: "00000000-0000-4000-8000-0000000031e1" }, {}, {}, { outcome: "ignored", reason: "not_top_level" }],
+    ["a comment with a parent object on issue A", { parent: { id: "p" } }, {}, {}, { outcome: "held", reason: "ambiguous_comment" }],
+    ["another webhook", {}, { webhookId: "00000000-0000-4000-8000-0000000031b9" }, {}, { outcome: "ignored", reason: "source_not_allowed" }],
+    ["another workspace", {}, { organizationId: "00000000-0000-4000-8000-0000000031c9" }, {}, { outcome: "ignored", reason: "organization_not_allowed" }],
+    ["an update, not a create", {}, { action: "update" }, {}, { outcome: "ignored", reason: "not_create" }],
+  ];
+
+  it.each(cases)("%s: no compared ID, match flag, position, or code points", async (_label, data, extra, overrides, answer) => {
+    const { ns, stub } = isolatedNamespace("r1");
+    const res = await send(await signedRequest(commentEvent({ body: differentBody, ...data }, Date.now(), extra)), fieldEnv({ ...overrides, RELAY_STORE: ns }));
+    expect(res).toEqual({ status: 200, body: answer });
+    const rows = await stub.observationRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      compared_request_id: null,
+      comment_match: null,
+      first_mismatch_at: null,
+      expected_around: null,
+      actual_around: null,
+    });
+    expect(await dumpStore(stub)).not.toContain(leaked);
+  });
+
+  it("issue A with the same different text is still compared and held", async () => {
+    const { ns, stub } = isolatedNamespace("r1-a");
+    const res = await send(await signedRequest(commentEvent({ body: differentBody })), fieldEnv({ RELAY_STORE: ns }));
+    expect(res.body).toEqual({ outcome: "held", reason: "request_mismatch" });
+    expect(await stub.observationRows()).toMatchObject([
+      { compared_request_id: "R-0031-0001", comment_match: 0, first_mismatch_at: renderRequestComment(REQUEST).indexOf("synthetic") },
+    ]);
+  });
+
+  it("an inactive or expired request is not compared", async () => {
+    for (const request of [{ ...REQUEST, active: false }, { ...REQUEST, expiresAt: "2020-01-01T00:00:00Z" }]) {
+      const { ns, stub } = isolatedNamespace("r1-off");
+      const scope = JSON.stringify({ ...SCOPE, requests: [request] });
+      await send(await signedRequest(commentEvent({ body: differentBody })), fieldEnv({ RELAY_INTAKE_SCOPE: scope, RELAY_STORE: ns }));
+      expect(await stub.observationRows()).toMatchObject([{ compared_request_id: null, expected_around: null }]);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. R2: minimal record of a signed, in-scope delivery refused as stale
+// ---------------------------------------------------------------------------
+
+describe("R2: stale_timestamp after a valid signature", () => {
+  it("records the first delivery and a retry 61 s and 1 h later with the same webhookTimestamp", async () => {
+    const { ns, stub } = isolatedNamespace("r2");
+    // Both deliveries carry the timestamp of the first one, as a retry that
+    // keeps the original body would.
+    const firstAt = Date.now() - 61_000;
+    const event = commentEvent({}, firstAt);
+    const commentId = (event.data as Body).id as string;
+    const first = await send(await signedRequest(event, { deliveryId: "dlv-r2-1" }), fieldEnv({ RELAY_STORE: ns }));
+    const retry = await send(await signedRequest(event, { deliveryId: "dlv-r2-2" }), fieldEnv({ RELAY_STORE: ns }));
+    expect(first).toEqual({ status: 401, body: { error: "stale_timestamp" } });
+    expect(retry).toEqual({ status: 401, body: { error: "stale_timestamp" } });
+
+    const rows = await stub.staleDeliveryRows();
+    expect(rows.map((r) => [r.delivery_id, r.comment_id, r.webhook_timestamp, r.linear_timestamp])).toEqual([
+      ["dlv-r2-1", commentId, firstAt, firstAt],
+      ["dlv-r2-2", commentId, firstAt, firstAt],
+    ]);
+    for (const r of rows) {
+      expect(r.body_lag_ms as number).toBeGreaterThan(60_000);
+      expect(r.header_lag_ms).toBe(r.body_lag_ms);
+      expect(Object.keys(r).sort()).toEqual(
+        ["body_lag_ms", "comment_id", "delivery_id", "header_lag_ms", "linear_timestamp", "received_at", "seq", "webhook_timestamp"],
+      );
+    }
+    // Nothing else is saved, scheduled, or sent.
+    expect(await stub.observationRows()).toEqual([]);
+    expect(await stub.intakeSnapshot()).toEqual({ requests: [], reservations: [], receipts: [] });
+    const dispatch = await stub.dispatchSnapshot();
+    expect([dispatch.attempts, dispatch.mockSends, dispatch.seq]).toEqual([[], [], 0]);
+    await runInDurableObject(stub, async (_i: RelayStore, state) => {
+      expect(await state.storage.getAlarm()).toBeNull();
+    });
+    const dump = await dumpStore(stub);
+    for (const value of [QUESTION, "review_request", SECRET, ORG_ID, WEBHOOK_ID]) expect(dump).not.toContain(value);
+    expect(await takeBlockedAttempts()).toEqual([]);
+  });
+
+  it("an hour-old retry is recorded the same way", async () => {
+    const { ns, stub } = isolatedNamespace("r2-hour");
+    const at = Date.now() - 3_600_000;
+    const res = await send(await signedRequest(commentEvent({}, at)), fieldEnv({ RELAY_STORE: ns }));
+    expect(res.status).toBe(401);
+    expect(await stub.staleDeliveryRows()).toMatchObject([{ webhook_timestamp: at }]);
+  });
+
+  const notRecorded: [string, (at: number) => Promise<Incoming>, number, string][] = [
+    ["a bad signature on the same stale event", async (at) => signedRequest(commentEvent({}, at), { secret: "another-fake-secret-1234567890" }), 401, "invalid_signature"],
+    ["a stale comment on an issue that is not allowed", async (at) => signedRequest(commentEvent({ issueId: "00000000-0000-4000-8000-0000000031a9" }, at)), 401, "stale_timestamp"],
+    ["a stale delivery from another webhook", async (at) => signedRequest(commentEvent({}, at, { webhookId: "00000000-0000-4000-8000-0000000031b9" })), 401, "stale_timestamp"],
+    ["a stale delivery of another type", async (at) => signedRequest(commentEvent({}, at, { type: "Issue" })), 401, "stale_timestamp"],
+    [
+      "a stale delivery without a delivery ID",
+      async (at) => {
+        const req = await signedRequest(commentEvent({}, at));
+        req.headers.delete("linear-delivery");
+        return req;
+      },
+      401,
+      "stale_timestamp",
+    ],
+    ["a malformed body", async () => {
+      const raw = "not json";
+      return new Request(PATH, { method: "POST", headers: { "linear-signature": await signLinearBody(raw, SECRET), "linear-delivery": "d" }, body: raw }) as Incoming;
+    }, 400, "malformed_body"],
+  ];
+
+  it.each(notRecorded)("records nothing for %s", async (_label, make, status, error) => {
+    const { ns, stub } = isolatedNamespace("r2-none");
+    const res = await send(await make(Date.now() - 61_000), fieldEnv({ RELAY_STORE: ns }));
+    expect(res).toEqual({ status, body: { error } });
+    expect(await stub.staleDeliveryRows()).toEqual([]);
+    expect(await stub.observationRows()).toEqual([]);
+  });
+
+  it("records nothing for a body over the size limit", async () => {
+    const { ns, stub } = isolatedNamespace("r2-413");
+    const raw = "x".repeat(70 * 1024);
+    const req = new Request(PATH, { method: "POST", headers: { "linear-signature": await signLinearBody(raw, SECRET) }, body: raw }) as Incoming;
+    const res = await worker.fetch(req, fieldEnv({ RELAY_STORE: ns }));
+    expect(res.status).toBe(413);
+    expect(await stub.staleDeliveryRows()).toEqual([]);
+  });
+
+  it("keeps the 401 when the record cannot be written", async () => {
+    const config = loadFieldIntakeConfig({ LINEAR_WEBHOOK_SECRET: SECRET, RELAY_INTAKE_SCOPE: SCOPE_JSON });
+    if (!config.ok) throw new Error("fixture scope invalid");
+    const refuse = () => Promise.reject(new Error("store must not be used"));
+    for (const observeStale of [() => Promise.reject(new Error("simulated failure")), () => new Promise<void>(() => {})]) {
+      const res = await handleLinearEvent(await signedRequest(commentEvent({}, Date.now() - 61_000)), {
+        config: config.config,
+        store: { claim: refuse, recordReceipt: refuse },
+        now: Date.now,
+        observeStale,
+      });
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ error: "stale_timestamp" });
+    }
+  });
+
+  it("is not used in local mock mode", async () => {
+    // The local mock passes neither hook; a stale delivery there stores nothing new.
+    const { ns, stub } = isolatedNamespace("r2-local");
+    const raw = JSON.stringify({ ...commentEvent({}, Date.now() - 61_000), webhookId: MOCK_INTAKE_CONFIG.webhookId, organizationId: MOCK_INTAKE_CONFIG.organizationId });
+    const req = new Request(PATH, {
+      method: "POST",
+      headers: { "linear-signature": await signLinearBody(raw, MOCK_INTAKE_CONFIG.signingSecret), "linear-delivery": "d-local" },
+      body: raw,
+    }) as Incoming;
+    const res = await worker.fetch(req, { ...env, RELAY_STORE: ns } as Env);
+    expect(res.status).toBe(401);
+    expect(await stub.staleDeliveryRows()).toEqual([]);
+  });
+});

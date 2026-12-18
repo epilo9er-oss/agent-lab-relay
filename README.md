@@ -92,7 +92,7 @@ The Grok adapter sends only the v1 `review_request` references (request, issue, 
 
 ### Field-observe test environment
 
-`wrangler.jsonc` has one deployable environment, `test`, with `RELAY_MODE=field-observe` and `RELAY_DISPATCH=off`. It checks real Linear deliveries against a scope and signing secret kept in Workers Secrets, answers 503 if either is missing or invalid, keeps the mock routes and the Muse sequence at 404, sends nothing, and records metadata only (no comment text) per delivery. The top level stays the local mock with no public address. Details: [docs/field-observe.md](docs/field-observe.md).
+`wrangler.jsonc` has one deployable environment, `test`, with `RELAY_MODE=field-observe` and `RELAY_DISPATCH=off`. It checks real Linear deliveries against a scope and signing secret kept in Workers Secrets, answers 503 if either is missing or invalid, keeps the mock routes and the Muse sequence at 404, sends nothing, and records metadata per delivery. It never stores a whole comment; for the registered request comment on the approved issue that differs from the registration, it keeps up to 7 code points of the expected and received text around the first difference. Signed, in-scope deliveries refused as stale get a record of IDs and times only. The top level stays the local mock with no public address. Details: [docs/field-observe.md](docs/field-observe.md).
 
 ### Offline runs
 
@@ -167,7 +167,7 @@ Grok 어댑터는 v1 `review_request`의 요청·이슈·원댓글·루트·만�
 
 ### 관측 전용 시험 환경
 
-`wrangler.jsonc`에서 배포할 수 있는 환경은 `test` 하나이며 `RELAY_MODE=field-observe`, `RELAY_DISPATCH=off`입니다. 실제 Linear 전달을 Workers Secret의 범위와 서명 비밀값으로 검증하고, 둘 중 하나라도 없거나 잘못되면 503으로 거절합니다. 모의 경로와 Muse 순번은 404로 두고, 아무것도 발송하지 않으며, 전달마다 댓글 본문 없이 메타데이터만 기록합니다. 최상위 설정은 공개 주소가 없는 로컬 모의 환경으로 유지합니다. 자세한 내용은 [docs/field-observe.md](docs/field-observe.md)에 있습니다.
+`wrangler.jsonc`에서 배포할 수 있는 환경은 `test` 하나이며 `RELAY_MODE=field-observe`, `RELAY_DISPATCH=off`입니다. 실제 Linear 전달을 Workers Secret의 범위와 서명 비밀값으로 검증하고, 둘 중 하나라도 없거나 잘못되면 503으로 거절합니다. 모의 경로와 Muse 순번은 404로 두고, 아무것도 발송하지 않으며, 전달마다 메타데이터를 기록합니다. 댓글 본문 전체는 저장하지 않습니다. 다만 승인된 이슈의 등록 요청 댓글이 등록 내용과 다르면 첫 차이 위치 앞뒤로 기대값과 실제값을 각각 최대 7개 코드 포인트씩 남깁니다. 서명은 맞지만 시각이 지나 거절된 범위 내 전달은 ID와 시각만 기록합니다. 최상위 설정은 공개 주소가 없는 로컬 모의 환경으로 유지합니다. 자세한 내용은 [docs/field-observe.md](docs/field-observe.md)에 있습니다.
 
 ### 오프라인 실행
 
