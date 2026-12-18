@@ -2,6 +2,7 @@ import { OutboundBlockedError, sendOutbound } from "./outbound";
 import type { MockEventInput } from "./relay-store";
 import { handleLinearEvent, type IntakeStore } from "./linear/intake";
 import { MOCK_INTAKE_CONFIG } from "./linear/mock-fixture";
+import { FIELD_GROK_MODE } from "./bots/grok-field";
 import { loadFieldIntakeConfig } from "./linear/field-config";
 import { handleMuseSignal, MUSE_SIGNAL_PATH } from "./muse-signal";
 
@@ -16,6 +17,13 @@ const LOCAL_MOCK_MODE = "local-mock";
  * 404, and nothing is sent (sending runs only in local mock mode).
  */
 const FIELD_OBSERVE_MODE = "field-observe";
+/**
+ * AGE-32 Grok-only send test: the same intake and observation as
+ * field-observe, plus the Grok send step, which stays off unless
+ * RELAY_DISPATCH is `grok` and the Grok Secrets are valid (see
+ * src/bots/grok-field.ts). Mock routes and the Muse sequence stay 404.
+ */
+const FIELD_MODES = new Set([FIELD_OBSERVE_MODE, FIELD_GROK_MODE]);
 const MOCK_ROUTES = new Set(["/mock/events", "/mock/notify"]);
 const LINEAR_EVENTS_PATH = "/v1/linear/events";
 
@@ -51,7 +59,7 @@ export default {
     }
 
     // Linear webhook intake. Local mock mode checks deliveries against the
-    // synthetic fixture. Field-observe mode checks them against the scope in
+    // synthetic fixture. The field modes check them against the scope in
     // Workers Secrets and never reads the fixture; if a Secret is missing or
     // invalid it refuses every delivery with 503 before reading the body or
     // opening storage. In any other mode the route does not exist.
@@ -66,11 +74,11 @@ export default {
       if (env.RELAY_MODE === LOCAL_MOCK_MODE) {
         return handleLinearEvent(request, { config: MOCK_INTAKE_CONFIG, store, now: Date.now });
       }
-      if (env.RELAY_MODE === FIELD_OBSERVE_MODE) {
+      if (FIELD_MODES.has(env.RELAY_MODE)) {
         const loaded = loadFieldIntakeConfig(env);
         if (!loaded.ok) {
           // Names of the failed checks only, never a value.
-          console.warn(`field-observe intake not configured: ${loaded.problems.join("; ")}`);
+          console.warn(`${env.RELAY_MODE} intake not configured: ${loaded.problems.join("; ")}`);
           return Response.json(
             { error: "intake_not_configured" },
             { status: 503, headers: { "cache-control": "no-store" } },

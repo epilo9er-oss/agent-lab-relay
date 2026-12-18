@@ -9,6 +9,7 @@ import {
 } from "./dispatch";
 import { routeByTarget } from "./bots/connections";
 import { createGrokSender, type HttpTransport } from "./bots/grok";
+import { FIELD_GROK_MODE, loadFieldGrokSetup } from "./bots/grok-field";
 import { MOCK_GROK_CONNECTION } from "./bots/mock-grok";
 import type { RegisteredRequest } from "./linear/config";
 import type {
@@ -534,9 +535,38 @@ export class RelayStore extends DurableObject<Env> {
   /** Attempt IDs whose send call is running in this instance right now. */
   private readonly inFlight = new Set<string>();
 
-  /** Sending runs only in local mock mode, with the synthetic mock sender. */
+  /**
+   * Fetch used by the field-grok sender. Tests replace it inside
+   * runInDurableObject; production always uses the runtime's fetch, and only
+   * through the single-URL transport in src/bots/http.ts.
+   */
+  grokFetch: typeof fetch = (input, init) => fetch(input, init);
+
+  /**
+   * Which sender, if any, this instance may use right now. Sending runs only
+   * in local mock mode with the synthetic mock sender, or in field-grok mode
+   * with every switch on (src/bots/grok-field.ts). field-observe and every
+   * other mode never send.
+   */
+  private sendSetup(): { sender: DispatchSender; lookup: DispatchDeps["lookup"] } | null {
+    if (this.env.RELAY_MODE === "local-mock") {
+      if (this.env.RELAY_DISPATCH !== "mock") return null;
+      return {
+        sender: this.mockSender(),
+        lookup: (id) => MOCK_INTAKE_CONFIG.requests.find((r) => r.requestId === id),
+      };
+    }
+    const loaded = loadFieldGrokSetup(this.env, this.grokFetch);
+    if (loaded.ok) return loaded.setup;
+    if (loaded.state === "misconfigured") {
+      // Names of the failed checks only, never a value.
+      console.warn(`field-grok sending is switched on but not configured: ${loaded.problems.join("; ")}`);
+    }
+    return null;
+  }
+
   private dispatchEnabled(): boolean {
-    return this.env.RELAY_MODE === "local-mock" && this.env.RELAY_DISPATCH === "mock";
+    return this.sendSetup() !== null;
   }
 
   /**
@@ -614,12 +644,12 @@ export class RelayStore extends DurableObject<Env> {
   }
 
   private defaultDeps(): DispatchDeps {
-    const enabled = this.dispatchEnabled();
+    const setup = this.sendSetup();
     return {
-      sender: enabled ? this.mockSender() : null,
-      lookup: (id) => (enabled ? MOCK_INTAKE_CONFIG.requests.find((r) => r.requestId === id) : undefined),
+      sender: setup?.sender ?? null,
+      lookup: setup?.lookup ?? (() => undefined),
       now: Date.now,
-      scheduleAlarm: enabled,
+      scheduleAlarm: setup !== null,
     };
   }
 
@@ -683,6 +713,14 @@ export class RelayStore extends DurableObject<Env> {
         const reg = deps.lookup(row.request_id);
         if (!reg || !reg.active) {
           this.moveFrom(row.request_id, ["pending"], "cancelled", "request_inactive", nowIso, report);
+          continue;
+        }
+        // The registration must still name the issue the request was accepted
+        // on. A scope moved to another issue in between is not sent. (The
+        // target is read from the registration and routed by label, so a
+        // label without its own adapter is refused: no_connection.)
+        if (reg.issueId !== row.issue_id) {
+          this.moveFrom(row.request_id, ["pending"], "cancelled", "request_scope_changed", nowIso, report);
           continue;
         }
         const expiry = Math.min(Date.parse(reg.expiresAt), parseOr(row.expires_at, Infinity));
@@ -768,6 +806,19 @@ export class RelayStore extends DurableObject<Env> {
         outcome = { kind: "unknown", reason: err instanceof SendTimeoutError ? "send_timeout" : "send_failed" };
       }
       this.finishSend(ref, outcome, deps.now());
+      if (this.env.RELAY_MODE === FIELD_GROK_MODE) {
+        // One line per send for Workers Logs: references and the outcome
+        // only, never the URL, the key or comment text.
+        console.log(
+          JSON.stringify({
+            event: "grok_send",
+            request_id: ref.requestId,
+            attempt_id: ref.attemptId,
+            outcome: outcome.kind,
+            reason: "reason" in outcome ? outcome.reason : null,
+          }),
+        );
+      }
     } finally {
       // If recording the outcome failed, the row stays `sending` with no
       // live send, and the next sweep moves it to needs_check.

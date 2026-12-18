@@ -38,7 +38,10 @@ export type HttpTransport = (url: string, init: RequestInit) => Promise<Response
 
 /** Names a deployment would use. No value is stored in this repository. */
 export interface GrokEnv {
-  /** Plain variable: the fixed Grok routine webhook URL. */
+  /**
+   * Workers Secret: the fixed Grok routine webhook URL. Kept as a Secret
+   * (AGE-32) so the address is not in the public repository or config.
+   */
   GROK_WEBHOOK_URL?: string;
   /** Workers Secret: the Bearer key of that routine. */
   GROK_WEBHOOK_KEY?: string;

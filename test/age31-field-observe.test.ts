@@ -434,8 +434,9 @@ describe("wrangler.jsonc", () => {
     expect(config.route).toBeUndefined();
   });
 
-  it("has exactly one deployable environment, test, in field-observe with sending off", () => {
-    expect(Object.keys(config.env)).toEqual(["test"]);
+  it("keeps the deployable environment test in field-observe with sending off", () => {
+    // AGE-32 added env.grok (checked in test/age32-grok-dispatch.test.ts).
+    expect(Object.keys(config.env)).toEqual(["test", "grok"]);
     const t = config.env.test;
     expect(t.vars).toEqual({ RELAY_MODE: "field-observe", RELAY_DISPATCH: "off" });
     expect(t.workers_dev).toBe(true);

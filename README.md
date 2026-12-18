@@ -92,7 +92,9 @@ The Grok adapter sends only the v1 `review_request` references (request, issue, 
 
 ### Field-observe test environment
 
-`wrangler.jsonc` has one deployable environment, `test`, with `RELAY_MODE=field-observe` and `RELAY_DISPATCH=off`. It checks real Linear deliveries against a scope and signing secret kept in Workers Secrets, answers 503 if either is missing or invalid, keeps the mock routes and the Muse sequence at 404, sends nothing, and records metadata per delivery. It never stores a whole comment; for the registered request comment on the approved issue that differs from the registration, it keeps up to 7 code points of the expected and received text around the first difference. Signed, in-scope deliveries refused as stale get a record of IDs and times only. The top level stays the local mock with no public address. Details: [docs/field-observe.md](docs/field-observe.md).
+`wrangler.jsonc` has two deployable environments. `test` has `RELAY_MODE=field-observe` and `RELAY_DISPATCH=off`. It checks real Linear deliveries against a scope and signing secret kept in Workers Secrets, answers 503 if either is missing or invalid, keeps the mock routes and the Muse sequence at 404, sends nothing, and records metadata per delivery. It never stores a whole comment; for the registered request comment on the approved issue that differs from the registration, it keeps up to 7 code points of the expected and received text around the first difference. Signed, in-scope deliveries refused as stale get a record of IDs and times only. The top level stays the local mock with no public address. Details: [docs/field-observe.md](docs/field-observe.md).
+
+The second, `grok`, runs `RELAY_MODE=field-grok` for the Grok-only send test: the same intake, plus one call to Grok Bot's routine webhook per approved request, never repeated. It sends only when `RELAY_DISPATCH` is `grok` (it is `off` in the config) and the intake scope and the Grok URL and key Secrets are all valid; the Muse sequence stays 404. Details, stop order and Grok-side setup: [docs/grok-dispatch.md](docs/grok-dispatch.md).
 
 ### Offline runs
 
@@ -167,7 +169,9 @@ Grok 어댑터는 v1 `review_request`의 요청·이슈·원댓글·루트·만�
 
 ### 관측 전용 시험 환경
 
-`wrangler.jsonc`에서 배포할 수 있는 환경은 `test` 하나이며 `RELAY_MODE=field-observe`, `RELAY_DISPATCH=off`입니다. 실제 Linear 전달을 Workers Secret의 범위와 서명 비밀값으로 검증하고, 둘 중 하나라도 없거나 잘못되면 503으로 거절합니다. 모의 경로와 Muse 순번은 404로 두고, 아무것도 발송하지 않으며, 전달마다 메타데이터를 기록합니다. 댓글 본문 전체는 저장하지 않습니다. 다만 승인된 이슈의 등록 요청 댓글이 등록 내용과 다르면 첫 차이 위치 앞뒤로 기대값과 실제값을 각각 최대 7개 코드 포인트씩 남깁니다. 서명은 맞지만 시각이 지나 거절된 범위 내 전달은 ID와 시각만 기록합니다. 최상위 설정은 공개 주소가 없는 로컬 모의 환경으로 유지합니다. 자세한 내용은 [docs/field-observe.md](docs/field-observe.md)에 있습니다.
+`wrangler.jsonc`에서 배포할 수 있는 환경은 두 개입니다. `test`는 `RELAY_MODE=field-observe`, `RELAY_DISPATCH=off`입니다. 실제 Linear 전달을 Workers Secret의 범위와 서명 비밀값으로 검증하고, 둘 중 하나라도 없거나 잘못되면 503으로 거절합니다. 모의 경로와 Muse 순번은 404로 두고, 아무것도 발송하지 않으며, 전달마다 메타데이터를 기록합니다. 댓글 본문 전체는 저장하지 않습니다. 다만 승인된 이슈의 등록 요청 댓글이 등록 내용과 다르면 첫 차이 위치 앞뒤로 기대값과 실제값을 각각 최대 7개 코드 포인트씩 남깁니다. 서명은 맞지만 시각이 지나 거절된 범위 내 전달은 ID와 시각만 기록합니다. 최상위 설정은 공개 주소가 없는 로컬 모의 환경으로 유지합니다. 자세한 내용은 [docs/field-observe.md](docs/field-observe.md)에 있습니다.
+
+두 번째 환경 `grok`은 Grok 단독 발송 시험용 `RELAY_MODE=field-grok`입니다. 수신 검사는 같고, 승인된 요청마다 Grok Bot 루틴 Webhook을 한 번만 호출하며 다시 보내지 않습니다. `RELAY_DISPATCH`가 `grok`이고(설정값은 `off`) 수신 범위와 Grok URL·키 Secret이 모두 유효할 때만 발송합니다. Muse 순번은 404로 둡니다. 자세한 내용과 중지 순서, Grok 쪽 설정은 [docs/grok-dispatch.md](docs/grok-dispatch.md)에 있습니다.
 
 ### 오프라인 실행
 
