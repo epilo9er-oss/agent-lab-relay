@@ -90,6 +90,10 @@ A send that fails, loses its answer, or gets no valid result within 10 minutes b
 
 The Grok adapter sends only the v1 `review_request` references (request, issue, comment, root, expiry) to a fixed URL with a Bearer key kept as a Workers Secret. HTTP 200 is recorded as accepted, not done; a refusal or rate limit is held; a lost answer needs a check. `GET /v1/muse/signal` returns only `{"v":1,"seq":N}` with `Cache-Control: no-store` and limits excessive reads. Muse's confirmation reply uses its own first line and never changes the sequence. Details: [docs/bots-and-signal.md](docs/bots-and-signal.md).
 
+### Field-observe test environment
+
+`wrangler.jsonc` has one deployable environment, `test`, with `RELAY_MODE=field-observe` and `RELAY_DISPATCH=off`. It checks real Linear deliveries against a scope and signing secret kept in Workers Secrets, answers 503 if either is missing or invalid, keeps the mock routes and the Muse sequence at 404, sends nothing, and records metadata per delivery. It never stores a whole comment; for the registered request comment on the approved issue that differs from the registration, it keeps up to 7 code points of the expected and received text around the first difference. Signed, in-scope deliveries refused as stale get a record of IDs and times only. The top level stays the local mock with no public address. Details: [docs/field-observe.md](docs/field-observe.md).
+
 ### Offline runs
 
 `npm run dev` starts Wrangler through `scripts/dev.mjs`, which always sets:
@@ -160,6 +164,10 @@ npm run dev     # http://127.0.0.1:8787 에서 로컬 서버 실행
 ### Grok 발송과 Muse 순번 (모의)
 
 Grok 어댑터는 v1 `review_request`의 요청·이슈·원댓글·루트·만료 참조만 고정 URL로 보내며, Bearer 키는 Workers Secret으로 분리합니다. HTTP 200은 완료가 아니라 접수로 기록하고, 거절과 한도 초과는 보류, 응답 유실은 확인 필요로 남깁니다. 로컬 모의 모드에서는 HTTP 요청을 실제로 보내지 않고 SQLite에 기록만 합니다. `GET /v1/muse/signal`은 `{"v":1,"seq":N}`만 `Cache-Control: no-store`로 반환하고 과도한 조회를 제한합니다. Muse의 확인 답글은 별도 첫 줄(`PM 확인`)을 써서 순번을 바꾸지 않습니다. 자세한 내용은 [docs/bots-and-signal.md](docs/bots-and-signal.md)에 있습니다.
+
+### 관측 전용 시험 환경
+
+`wrangler.jsonc`에서 배포할 수 있는 환경은 `test` 하나이며 `RELAY_MODE=field-observe`, `RELAY_DISPATCH=off`입니다. 실제 Linear 전달을 Workers Secret의 범위와 서명 비밀값으로 검증하고, 둘 중 하나라도 없거나 잘못되면 503으로 거절합니다. 모의 경로와 Muse 순번은 404로 두고, 아무것도 발송하지 않으며, 전달마다 메타데이터를 기록합니다. 댓글 본문 전체는 저장하지 않습니다. 다만 승인된 이슈의 등록 요청 댓글이 등록 내용과 다르면 첫 차이 위치 앞뒤로 기대값과 실제값을 각각 최대 7개 코드 포인트씩 남깁니다. 서명은 맞지만 시각이 지나 거절된 범위 내 전달은 ID와 시각만 기록합니다. 최상위 설정은 공개 주소가 없는 로컬 모의 환경으로 유지합니다. 자세한 내용은 [docs/field-observe.md](docs/field-observe.md)에 있습니다.
 
 ### 오프라인 실행
 

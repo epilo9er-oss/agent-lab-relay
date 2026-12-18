@@ -2,6 +2,14 @@ import { renderRequestComment, type IntakeConfig, type RegisteredRequest } from 
 import { readBodyWithLimit } from "./body";
 import { optionalIsoTime, type RelayCommentEvent } from "./event";
 import { confirmationRequestId, looksLikeConfirmation } from "./confirmation";
+import {
+  describeDelivery,
+  describeStaleDelivery,
+  type DeliveryObservation,
+  type ObservedDelivery,
+  type StaleDelivery,
+  type StaleDeliveryRecord,
+} from "./observe";
 import { looksLikeResult, parseResultComment, type ParsedResult } from "./result";
 import { verifyLinearSignature } from "./signature";
 
@@ -151,7 +159,25 @@ export interface IntakeDeps {
    * The hook must not send anything.
    */
   onEvent?: (event: RelayCommentEvent) => void;
+  /**
+   * Field observation (field-observe mode only). Called once per delivery
+   * that passed every refusal check, after its answer is decided, with
+   * metadata only (see ./observe.ts). It cannot change the answer: a
+   * failure or timeout here is swallowed. Never called for 400/401/413.
+   */
+  observe?: (observation: DeliveryObservation) => Promise<void>;
+  /**
+   * Field-observe mode only. Called for a delivery refused 401
+   * `stale_timestamp` after its signature was verified, when it is in the
+   * approved scope (see describeStaleDelivery). Best effort like `observe`:
+   * it cannot change the 401, and it never saves a request, reservation, or
+   * sequence, or sends anything.
+   */
+  observeStale?: (record: StaleDeliveryRecord) => Promise<void>;
 }
+
+/** Time allowed for writing one observation row. */
+export const OBSERVE_TIMEOUT_MS = 1_000;
 
 type ResponseBody =
   | { outcome: "accepted" | "duplicate"; reason?: "reservation_restored" }
@@ -268,6 +294,61 @@ function parseResultHeaderRequestId(body: string): string {
 }
 
 export async function handleLinearEvent(request: Request, deps: IntakeDeps): Promise<Response> {
+  const { observe, observeStale } = deps;
+  if (!observe && !observeStale) return processDelivery(request, deps);
+
+  const startedAt = deps.now();
+  const tap: { seen?: ObservedDelivery; stale?: StaleDelivery } = {};
+  const response = await processDelivery(
+    request,
+    deps,
+    (s) => {
+      tap.seen = s;
+    },
+    (s) => {
+      tap.stale = s;
+    },
+  );
+  if (tap.stale && observeStale) {
+    try {
+      const record = describeStaleDelivery(tap.stale, deps.config);
+      if (record) await withDeadline(observeStale(record), OBSERVE_TIMEOUT_MS);
+    } catch {
+      // Best effort; the answer stays 401.
+    }
+    return response;
+  }
+  const seen = tap.seen;
+  if (!seen || !observe) return response;
+  let outcome: string | null = null;
+  let reason: string | null = null;
+  try {
+    const answer = (await response.clone().json()) as { outcome?: unknown; reason?: unknown; error?: unknown };
+    outcome = typeof answer.outcome === "string" ? answer.outcome : typeof answer.error === "string" ? answer.error : null;
+    reason = typeof answer.reason === "string" ? answer.reason : null;
+  } catch {
+    // Every intake answer is JSON; leave both null if not.
+  }
+  try {
+    const observation = describeDelivery(
+      seen,
+      deps.config,
+      { status: response.status, outcome, reason },
+      Math.max(0, deps.now() - startedAt),
+    );
+    await withDeadline(observe(observation), OBSERVE_TIMEOUT_MS);
+  } catch {
+    // Observation is best effort and never changes the answer.
+  }
+  return response;
+}
+
+async function processDelivery(
+  request: Request,
+  deps: IntakeDeps,
+  onSeen?: (seen: ObservedDelivery) => void,
+  onStale?: (stale: StaleDelivery) => void,
+): Promise<Response> {
   if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405);
 
   let rawBody: ArrayBuffer;
@@ -301,6 +382,9 @@ export async function handleLinearEvent(request: Request, deps: IntakeDeps): Pro
   }
   const now = deps.now();
   if (Math.abs(now - webhookTimestamp) > TIMESTAMP_TOLERANCE_MS) {
+    // The signature is valid here, so only Linear (or a replay of its
+    // delivery) can reach this point.
+    onStale?.({ now, headers: request.headers, event });
     return reply({ error: "stale_timestamp" }, 401);
   }
 
@@ -310,6 +394,7 @@ export async function handleLinearEvent(request: Request, deps: IntakeDeps): Pro
   }
 
   const receivedAt = new Date(now).toISOString();
+  onSeen?.({ deliveryId, receivedAt, now, bodyBytes: rawBody.byteLength, headers: request.headers, event });
   const classified = classifyEvent(event, deps.config, now);
   const timeoutMs = deps.storeTimeoutMs ?? DEFAULT_STORE_TIMEOUT_MS;
   // Looked up only for result replies; the store may be an RPC stub.

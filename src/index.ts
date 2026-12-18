@@ -2,12 +2,20 @@ import { OutboundBlockedError, sendOutbound } from "./outbound";
 import type { MockEventInput } from "./relay-store";
 import { handleLinearEvent, type IntakeStore } from "./linear/intake";
 import { MOCK_INTAKE_CONFIG } from "./linear/mock-fixture";
+import { loadFieldIntakeConfig } from "./linear/field-config";
 import { handleMuseSignal, MUSE_SIGNAL_PATH } from "./muse-signal";
 
 export { RelayStore } from "./relay-store";
 
 const STORE_NAME = "default";
+/** Local development and tests only. Never deployed (see wrangler.jsonc). */
 const LOCAL_MOCK_MODE = "local-mock";
+/**
+ * AGE-31 field test: real Linear deliveries are checked against the scope
+ * in Workers Secrets and observed. Mock routes and the Muse sequence stay
+ * 404, and nothing is sent (sending runs only in local mock mode).
+ */
+const FIELD_OBSERVE_MODE = "field-observe";
 const MOCK_ROUTES = new Set(["/mock/events", "/mock/notify"]);
 const LINEAR_EVENTS_PATH = "/v1/linear/events";
 
@@ -42,11 +50,12 @@ export default {
       return json({ error: "not_found" }, 404);
     }
 
-    // Linear webhook intake. Until a deployment registers its own scope and
-    // signing secret, the route runs only in local mock mode against the
-    // synthetic fixture; in any other mode it does not exist.
+    // Linear webhook intake. Local mock mode checks deliveries against the
+    // synthetic fixture. Field-observe mode checks them against the scope in
+    // Workers Secrets and never reads the fixture; if a Secret is missing or
+    // invalid it refuses every delivery with 503 before reading the body or
+    // opening storage. In any other mode the route does not exist.
     if (url.pathname === LINEAR_EVENTS_PATH) {
-      if (env.RELAY_MODE !== LOCAL_MOCK_MODE) return json({ error: "not_found" }, 404);
       // The store is opened only when a delivery gets as far as saving, so a
       // request refused earlier (413, 401, 400) never touches storage.
       const store: IntakeStore = {
@@ -54,7 +63,28 @@ export default {
         recordReceipt: (receipt) => getStore(env).recordReceipt(receipt),
         submitResult: (result) => getStore(env).submitResult(result),
       };
-      return handleLinearEvent(request, { config: MOCK_INTAKE_CONFIG, store, now: Date.now });
+      if (env.RELAY_MODE === LOCAL_MOCK_MODE) {
+        return handleLinearEvent(request, { config: MOCK_INTAKE_CONFIG, store, now: Date.now });
+      }
+      if (env.RELAY_MODE === FIELD_OBSERVE_MODE) {
+        const loaded = loadFieldIntakeConfig(env);
+        if (!loaded.ok) {
+          // Names of the failed checks only, never a value.
+          console.warn(`field-observe intake not configured: ${loaded.problems.join("; ")}`);
+          return Response.json(
+            { error: "intake_not_configured" },
+            { status: 503, headers: { "cache-control": "no-store" } },
+          );
+        }
+        return handleLinearEvent(request, {
+          config: loaded.config,
+          store,
+          now: Date.now,
+          observe: (observation) => getStore(env).recordObservation(observation),
+          observeStale: (record) => getStore(env).recordStaleDelivery(record),
+        });
+      }
+      return json({ error: "not_found" }, 404);
     }
 
     // Muse's public sequence. Like the intake, it exists only in local mock
